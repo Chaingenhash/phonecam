@@ -32,13 +32,15 @@ struct Frame {
     timestamp: u32,
     /// seq -> (marker, payload)
     packets: HashMap<u16, (bool, Vec<u8>)>,
+    marker_seq: Option<u16>,
 }
 
 pub struct Depacketizer {
     ssrc: Option<u32>,
     need_idr: bool,
-    /// Highest sequence number seen so far (in wrapping order).
-    highest_seq: Option<u16>,
+    /// Marker seq of the last finished frame; None when continuity is unknown
+    /// (start, SSRC change, or after an incomplete frame lost its marker).
+    prev_end: Option<u16>,
     /// Timestamp of the last frame emitted or dropped.
     last_done_ts: Option<u32>,
     frame: Option<Frame>,
@@ -56,7 +58,7 @@ impl Depacketizer {
         Depacketizer {
             ssrc: None,
             need_idr: true,
-            highest_seq: None,
+            prev_end: None,
             last_done_ts: None,
             frame: None,
             stats: DepacketizerStats::default(),
@@ -69,16 +71,44 @@ impl Depacketizer {
 
     fn reset(&mut self) {
         self.need_idr = true;
-        self.highest_seq = None;
+        self.prev_end = None;
         self.last_done_ts = None;
         self.frame = None;
     }
 
-    fn drop_frame(&mut self, ts: u32) {
+    /// Drops the frame in progress, which never completed.
+    fn drop_incomplete(&mut self) {
+        let Some(f) = self.frame.take() else { return };
         self.stats.frames_dropped += 1;
         self.need_idr = true;
-        self.last_done_ts = Some(ts);
-        self.frame = None;
+        self.last_done_ts = Some(f.timestamp);
+        // Anchor on any held packet; offsets are relative so wrapping is safe.
+        let Some(&anchor) = f.packets.keys().next() else {
+            self.prev_end = None;
+            return;
+        };
+        let off = |s: u16| s.wrapping_sub(anchor) as i16;
+        let min = f
+            .packets
+            .keys()
+            .copied()
+            .min_by_key(|&s| off(s))
+            .unwrap_or(anchor);
+        let max = f
+            .packets
+            .keys()
+            .copied()
+            .max_by_key(|&s| off(s))
+            .unwrap_or(anchor);
+        let span = off(max) as i64 - off(min) as i64 + 1;
+        self.stats.lost += (span - f.packets.len() as i64).max(0) as u64;
+        if let Some(p) = self.prev_end {
+            let gap = min.wrapping_sub(p.wrapping_add(1)) as i16;
+            if gap > 0 {
+                self.stats.lost += gap as u64;
+            }
+        }
+        self.prev_end = f.marker_seq.map(|_| max);
     }
 
     pub fn push(&mut self, pkt: &RtpPacket) -> Option<AccessUnit> {
@@ -105,33 +135,12 @@ impl Depacketizer {
             }
         }
 
-        let new_frame = self.frame.as_ref().is_none_or(|f| f.timestamp != ts);
-
-        // Sequence gap accounting.
-        match self.highest_seq {
-            None => self.highest_seq = Some(pkt.seq),
-            Some(h) => {
-                let d = pkt.seq.wrapping_sub(h.wrapping_add(1)) as i16;
-                if d > 0 {
-                    self.stats.lost += d as u64;
-                    if new_frame {
-                        self.need_idr = true;
-                    }
-                }
-                if pkt.seq.wrapping_sub(h) as i16 > 0 {
-                    self.highest_seq = Some(pkt.seq);
-                }
-            }
-        }
-
-        if new_frame {
-            if let Some(f) = &self.frame {
-                let old = f.timestamp;
-                self.drop_frame(old);
-            }
+        if self.frame.as_ref().is_none_or(|f| f.timestamp != ts) {
+            self.drop_incomplete();
             self.frame = Some(Frame {
                 timestamp: ts,
                 packets: HashMap::new(),
+                marker_seq: None,
             });
         }
 
@@ -139,30 +148,49 @@ impl Depacketizer {
         frame
             .packets
             .insert(pkt.seq, (pkt.marker, pkt.payload.to_vec()));
+        if pkt.marker {
+            frame.marker_seq = Some(pkt.seq);
+        }
         if frame.packets.len() > MAX_FRAME_PACKETS {
-            self.drop_frame(ts);
+            self.drop_incomplete();
             return None;
         }
         // The marker packet may have arrived before its predecessors.
-        let marker_seq = frame
-            .packets
-            .iter()
-            .find(|(_, (m, _))| *m)
-            .map(|(s, _)| *s)?;
+        let marker_seq = frame.marker_seq?;
         if !is_contiguous(frame, marker_seq) || !edges_are_nal_boundaries(frame, marker_seq) {
             return None;
         }
 
         let frame = self.frame.take()?;
         self.last_done_ts = Some(ts);
+        let first = marker_seq.wrapping_sub(frame.packets.len() as u16 - 1);
+        let prev_end = self.prev_end.replace(marker_seq);
+
+        // Continuity with the previous frame: a hole means lost packets.
+        if let Some(p) = prev_end {
+            let gap = first.wrapping_sub(p.wrapping_add(1)) as i16;
+            if gap != 0 {
+                if gap > 0 {
+                    self.stats.lost += gap as u64;
+                }
+                self.stats.frames_dropped += 1;
+                self.need_idr = true;
+                return None;
+            }
+        }
         let Some((data, is_idr)) = reassemble(&frame) else {
             self.stats.frames_dropped += 1;
             self.need_idr = true;
             return None;
         };
-        if self.need_idr && !is_idr {
-            self.stats.frames_dropped += 1;
-            return None;
+        if self.need_idr {
+            // Without known continuity a leading hole is undetectable, so
+            // insist on a self-contained IDR access unit starting with SPS.
+            let ok = is_idr && (prev_end.is_some() || data.get(4).is_some_and(|b| b & 0x1F == 7));
+            if !ok {
+                self.stats.frames_dropped += 1;
+                return None;
+            }
         }
         self.need_idr = false;
         self.stats.frames_emitted += 1;
@@ -308,6 +336,12 @@ mod tests {
         au
     }
 
+    fn idr_big() -> Vec<u8> {
+        let mut au = nal(0x67, 10);
+        au.extend(nal(0x65, 3000));
+        au
+    }
+
     fn feed(d: &mut Depacketizer, pkts: &[Vec<u8>]) -> Vec<AccessUnit> {
         pkts.iter()
             .filter_map(|p| d.push(&RtpPacket::parse(p).unwrap()))
@@ -330,7 +364,9 @@ mod tests {
 
     #[test]
     fn fu_a_reassembly() {
-        let au = nal(0x65, 5000);
+        let mut au = nal(0x67, 10);
+        au.extend(nal(0x68, 5));
+        au.extend(nal(0x65, 5000));
         let mut seq = 0;
         let pkts = packetize(&au, &mut seq, 1000, 1);
         assert!(pkts.len() >= 5);
@@ -342,11 +378,14 @@ mod tests {
 
     #[test]
     fn reorder_within_frame() {
-        let au = nal(0x65, 5000);
+        let mut au = nal(0x67, 10);
+        au.extend(nal(0x68, 5));
+        au.extend(nal(0x65, 5000));
         let mut seq = 0;
         let mut pkts = packetize(&au, &mut seq, 1000, 1);
+        let n = pkts.len();
         pkts.swap(0, 3);
-        pkts.swap(1, 4);
+        pkts.swap(1, n - 1);
         pkts.swap(2, 3);
         let mut d = Depacketizer::new();
         let out = feed(&mut d, &pkts);
@@ -358,7 +397,8 @@ mod tests {
     #[test]
     fn loss_drops_until_idr() {
         let mut seq = 0;
-        let idr = nal(0x65, 3000);
+        let mut idr = nal(0x67, 10);
+        idr.extend(nal(0x65, 3000));
         let p = nal(0x41, 3000);
         let mut d = Depacketizer::new();
         let mut out = Vec::new();
@@ -393,7 +433,7 @@ mod tests {
     fn seq_wraparound_is_not_loss() {
         let mut seq = 65530;
         let mut d = Depacketizer::new();
-        let mut out = feed(&mut d, &packetize(&nal(0x65, 3000), &mut seq, 1000, 1));
+        let mut out = feed(&mut d, &packetize(&idr_big(), &mut seq, 1000, 1));
         out.extend(feed(
             &mut d,
             &packetize(&nal(0x41, 3000), &mut seq, 2000, 1),
@@ -439,6 +479,87 @@ mod tests {
         );
         assert!(feed(&mut d, &first).is_empty());
         assert_eq!(d.stats().frames_emitted, 2);
+    }
+
+    fn good_stream() -> (Depacketizer, u16) {
+        let mut d = Depacketizer::new();
+        let mut seq = 100;
+        assert_eq!(
+            feed(&mut d, &packetize(&idr_big(), &mut seq, 1000, 1)).len(),
+            1
+        );
+        (d, seq)
+    }
+
+    #[test]
+    fn reorder_in_later_frame_is_not_loss() {
+        let (mut d, mut seq) = good_stream();
+        let mut p = packetize(&nal(0x41, 3000), &mut seq, 2000, 1);
+        p.swap(0, 1);
+        let mut out = feed(&mut d, &p);
+        out.extend(feed(
+            &mut d,
+            &packetize(&nal(0x41, 3000), &mut seq, 3000, 1),
+        ));
+        assert_eq!(out.len(), 2);
+        assert_eq!(d.stats().lost, 0);
+        assert_eq!(d.stats().frames_dropped, 0);
+    }
+
+    #[test]
+    fn idr_missing_leading_packet_is_dropped() {
+        let (mut d, mut seq) = good_stream();
+        let mut broken = packetize(&idr_au(), &mut seq, 2000, 1);
+        broken.remove(0); // SPS
+        assert!(feed(&mut d, &broken).is_empty());
+        assert_eq!(d.stats().lost, 1);
+        assert_eq!(
+            feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 3000, 1)).len(),
+            0
+        );
+        let out = feed(&mut d, &packetize(&idr_au(), &mut seq, 4000, 1));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_idr);
+    }
+
+    #[test]
+    fn first_frame_without_sps_is_dropped() {
+        let mut d = Depacketizer::new();
+        let mut seq = 0;
+        assert!(feed(&mut d, &packetize(&nal(0x65, 100), &mut seq, 1000, 1)).is_empty());
+        assert_eq!(
+            feed(&mut d, &packetize(&idr_au(), &mut seq, 2000, 1)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn marker_packet_loss_drops_frame() {
+        let (mut d, mut seq) = good_stream();
+        let mut broken = packetize(&nal(0x41, 3000), &mut seq, 2000, 1);
+        broken.pop();
+        assert!(feed(&mut d, &broken).is_empty());
+        assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 3000, 1)).is_empty());
+        assert_eq!(d.stats().frames_dropped, 2);
+        assert_eq!(
+            feed(&mut d, &packetize(&idr_au(), &mut seq, 4000, 1)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn whole_frame_loss_requires_idr() {
+        let (mut d, mut seq) = good_stream();
+        assert_eq!(
+            feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 2000, 1)).len(),
+            1
+        );
+        let _lost = packetize(&nal(0x41, 50), &mut seq, 3000, 1);
+        assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 4000, 1)).is_empty());
+        assert_eq!(d.stats().lost, 1);
+        assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 5000, 1)).is_empty());
+        let out = feed(&mut d, &packetize(&idr_au(), &mut seq, 6000, 1));
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
