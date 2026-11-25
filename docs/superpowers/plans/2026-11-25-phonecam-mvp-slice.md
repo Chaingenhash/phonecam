@@ -42,12 +42,13 @@ receiver/
   src/lib.rs            module declarations
   src/rtp.rs            RTP header parse
   src/depacketize.rs    RFC 6184 → Annex-B access units, loss/IDR gating
+  src/packetize.rs      RFC 6184 packetizer (used by tests; mirrors the Kotlin one)
   src/yuv.rs            I420 → YUYV, placeholder frame
   src/decode.rs         OpenH264 decoder wrapper
   src/sink.rs           FrameSink trait + LoopbackSink (V4L2 ioctls)
   src/pipeline.rs       datagram → sink orchestration, idle placeholder
   src/main.rs           CLI, UDP loop
-  tests/testutil/mod.rs test-only RTP packetizer + OpenH264 encoder helper
+  tests/testutil/mod.rs test-only OpenH264 encoder helper
   tests/pipeline_e2e.rs
   tests/loopback_hw.rs  #[ignore] hardware test
 android/
@@ -101,7 +102,7 @@ docs/findings/2026-11-pipewire-and-latency.md   (written in Task 9)
 ### Task 2: H.264 depacketizer with loss gating
 
 **Files:**
-- Create: `receiver/src/depacketize.rs`, `receiver/tests/testutil/mod.rs`
+- Create: `receiver/src/depacketize.rs`, `receiver/src/packetize.rs`
 
 **Interfaces:**
 - Consumes: `RtpPacket` (Task 1).
@@ -116,7 +117,7 @@ docs/findings/2026-11-pipewire-and-latency.md   (written in Task 9)
       pub fn stats(&self) -> DepacketizerStats; // { packets, lost, frames_emitted, frames_dropped }
   }
   ```
-  Test helper (tests only): `pub fn packetize(au_annexb: &[u8], seq: &mut u16, ts: u32, ssrc: u32) -> Vec<Vec<u8>>` — mirror of the Kotlin packetizer (single NAL ≤1200 B payload, else FU-A; marker on last).
+  In `src/packetize.rs` (public, so integration tests can use it): `pub fn packetize(au_annexb: &[u8], seq: &mut u16, ts: u32, ssrc: u32) -> Vec<Vec<u8>>` — mirror of the Kotlin packetizer (single NAL ≤1200 B payload, else FU-A; marker on last).
 
 **Algorithm (not determined by the signature):**
 - Buffer packets of the *current* timestamp keyed by seq (handles reorder within a frame).
@@ -128,7 +129,7 @@ docs/findings/2026-11-pipewire-and-latency.md   (written in Task 9)
 - While `need_idr`, frames are dropped unless `is_idr` (contains NAL type 5); emitting an IDR clears it. The very first frame after `new()` also requires IDR.
 - SSRC change → reset all state (including `need_idr = true`).
 
-- [ ] **Step 1: Write failing tests (in `src/depacketize.rs` tests, using hand-built NALs; helper copied minimally or via a `#[cfg(test)] mod` in-crate)**
+- [ ] **Step 1: Write failing tests in `src/depacketize.rs` (hand-built NALs, packets from `packetize`)**
   - `single_nal_frame_roundtrip`: SPS+PPS+IDR small NALs, one AU → emitted AU equals input Annex-B, `is_idr = true`.
   - `fu_a_reassembly`: 5000-byte IDR NAL → ≥5 FU-A packets → reassembled bytes identical.
   - `reorder_within_frame`: FU-A packets delivered shuffled → identical output.
@@ -163,7 +164,7 @@ docs/findings/2026-11-pipewire-and-latency.md   (written in Task 9)
 
 ### Task 4: OpenH264 decoder wrapper
 
-**Files:** Create `receiver/src/decode.rs`; modify `Cargo.toml` (add `openh264 = "0.9"`); extend `tests/testutil/mod.rs` with an encoder helper.
+**Files:** Create `receiver/src/decode.rs`; modify `Cargo.toml` (add `openh264 = "0.9"`); create `tests/testutil/mod.rs` with an encoder helper.
 
 **Interfaces:**
 - Consumes: `AccessUnit` (Task 2), `I420`/`i420_to_yuyv` (Task 3).
@@ -302,6 +303,6 @@ docs/findings/2026-11-pipewire-and-latency.md   (written in Task 9)
 - [ ] **Step 1:** Run receiver with `--watch-usage` and phone streaming. Open Meet in Firefox (`about:config` untouched first), join a test call with "Phone Camera". Expected: live video; usage log shows `1` when the camera starts in Meet, `0` within seconds of leaving / switching camera.
 - [ ] **Step 2:** Leave Firefox closed for 2 minutes with WirePlumber running → expected: no usage events (WirePlumber probing doesn't take the capture token). If events appear, record which client (`fuser -v /dev/video10`) and try `media.webrtc.camera.allow-pipewire=false`; record outcome.
 - [ ] **Step 3:** Repeat Step 1 with Teams (web) in Firefox.
-- [ ] **Step 4:** Latency: phone filming the laptop screen showing a ms clock (e.g. `https://www.timeanddate.com/worldclock/timer.html` or a local page with `performance.now()`), Firefox showing the camera next to it; screenshot ×10; record p50/max of the difference for (a) ffplay direct-from-UDP is not needed — measure (a) Meet self-view and (b) the gum sample page. Record RSSI at the test spot (`adb shell dumpsys wifi | grep RSSI`).
+- [ ] **Step 4:** Latency: phone filming the laptop screen showing a ms clock (e.g. `https://www.timeanddate.com/worldclock/timer.html` or a local page with `performance.now()`), Firefox showing the camera next to it; screenshot ×10; record p50/max of the difference for (a) Meet self-view and (b) the gum sample page. Also log per-frame decode+write time from the receiver stats; true capture→loopback latency with clock sync arrives in Plan 2. Record RSSI at the test spot (`adb shell dumpsys wifi | grep RSSI`).
 - [ ] **Step 5:** Write findings doc: PipeWire behaviour + chosen config, latency numbers vs. spec target (<100 ms p50, <150 ms p95 at loopback; in-call informational), any surprises affecting Plans 2–5.
 - [ ] **Step 6:** Commit `docs: MVP findings on PipeWire usage events and latency`.
