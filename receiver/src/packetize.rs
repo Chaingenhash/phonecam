@@ -151,4 +151,40 @@ mod tests {
         assert_eq!(seqs, vec![65535, 0, 1]);
         assert_eq!(seq, 2);
     }
+
+    fn fnv1a64(data: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in data {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// Fixed cross-check vector; the identical vector is asserted in the
+    /// Android test `RtpPacketizerTest.matchesRustVector`.
+    #[test]
+    fn packetizer_matches_kotlin_vector() {
+        let mut au = vec![0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F];
+        au.extend([0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        au.extend([0, 0, 0, 1, 0x65]);
+        au.extend((0..2500).map(|i| (i % 251) as u8));
+        let mut seq: u16 = 65534;
+        let pkts = packetize(&au, &mut seq, 3000, 0x01020304);
+        assert_eq!(pkts.len(), 5);
+        let lens: Vec<usize> = pkts.iter().map(|p| p.len()).collect();
+        assert_eq!(lens, vec![16, 16, 1212, 1212, 118]);
+        let heads = [
+            "8060FFFE00000BB8010203046742C01F",
+            "8060FFFF00000BB80102030468CE3C80",
+            "8060000000000BB8010203047C850001",
+            "8060000100000BB8010203047C05C2C3",
+            "80E0000200000BB8010203047C45898A",
+        ];
+        for (p, h) in pkts.iter().zip(heads) {
+            let hex: String = p[..16].iter().map(|b| format!("{b:02X}")).collect();
+            assert_eq!(hex, h);
+        }
+        assert_eq!(fnv1a64(&pkts.concat()), 0xCEF0980C0484355C);
+    }
 }
