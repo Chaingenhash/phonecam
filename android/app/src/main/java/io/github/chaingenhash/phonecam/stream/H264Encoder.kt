@@ -22,7 +22,8 @@ class H264Encoder(
     private val cfg: StreamConfig,
     private val onAccessUnit: (ByteArray, Long, Boolean) -> Unit,
 ) {
-    val codecName: String = pickCodec()
+    private val codecInfo: MediaCodecInfo = pickCodec()
+    val codecName: String = codecInfo.name
     private val thread = HandlerThread("phonecam-encoder").apply { start() }
     private val codec: MediaCodec = MediaCodec.createByCodecName(codecName)
     val inputSurface: Surface
@@ -31,6 +32,8 @@ class H264Encoder(
     private var headerPathLogged = false
 
     init {
+        Log.i(TAG, "encoder: CBR advertised=" +
+            caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))
         Log.i(TAG, "encoder: using $codecName for ${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrate} bps")
         val format = MediaFormat.createVideoFormat(MIME, cfg.width, cfg.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -38,9 +41,17 @@ class H264Encoder(
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline)
+            setInteger(MediaFormat.KEY_PROFILE, pickProfile())
+            // ACodec fails configure() with INVALID_OPERATION when a profile is given without a level.
+            setInteger(MediaFormat.KEY_LEVEL, levelFor(cfg))
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            // OMX.qcom.video.encoder.avc rejects configure() with BAD_VALUE when low-latency is set
+            // but unsupported ("encoder does not support low-latency"), so only ask when advertised.
+            if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            } else {
+                Log.i(TAG, "encoder: $codecName does not advertise low-latency; not requesting it")
+            }
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
@@ -103,13 +114,29 @@ class H264Encoder(
         }
     }
 
-    private fun pickCodec(): String {
+    private val caps: MediaCodecInfo.CodecCapabilities get() = codecInfo.getCapabilitiesForType(MIME)
+
+    /** Constrained Baseline if advertised; else Baseline (with no B-frames the stream stays decodable by OpenH264). */
+    private fun pickProfile(): Int {
+        val cb = MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
+        val profiles = caps.profileLevels.map { it.profile }.toSet()
+        val chosen = if (cb in profiles) cb else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+        Log.i(TAG, "encoder: advertised AVC profiles ${profiles.sorted()}, using profile $chosen")
+        return chosen
+    }
+
+    /** Smallest common level covering the stream at 30 fps: 3.1 up to 720p, 4 up to 1080p. */
+    private fun levelFor(cfg: StreamConfig): Int =
+        if (cfg.width * cfg.height <= 1280 * 720) MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        else MediaCodecInfo.CodecProfileLevel.AVCLevel4
+
+    private fun pickCodec(): MediaCodecInfo {
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
             info.isEncoder && info.isHardwareAccelerated &&
                 info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
         }
         Log.i(TAG, "encoder: hardware AVC encoders: ${infos.joinToString { it.name }}")
-        return infos.firstOrNull()?.name ?: throw IllegalStateException("no hardware H.264 encoder")
+        return infos.firstOrNull() ?: throw IllegalStateException("no hardware H.264 encoder")
     }
 }
 
