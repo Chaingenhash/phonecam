@@ -1,0 +1,144 @@
+package io.github.chaingenhash.phonecam.stream
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import io.github.chaingenhash.phonecam.rtp.AnnexB
+
+private const val TAG = "phonecam"
+private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+
+/**
+ * Hardware H.264 encoder fed by [inputSurface]. Every keyframe handed to [onAccessUnit] is an
+ * Annex-B access unit that begins SPS, PPS, IDR (the receiver only syncs on that shape).
+ * Callbacks run on the encoder's own HandlerThread and must not block.
+ */
+class H264Encoder(
+    private val cfg: StreamConfig,
+    private val onAccessUnit: (ByteArray, Long, Boolean) -> Unit,
+) {
+    val codecName: String = pickCodec()
+    private val thread = HandlerThread("phonecam-encoder").apply { start() }
+    private val codec: MediaCodec = MediaCodec.createByCodecName(codecName)
+    val inputSurface: Surface
+
+    @Volatile private var config: ByteArray? = null
+    private var headerPathLogged = false
+
+    init {
+        Log.i(TAG, "encoder: using $codecName for ${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrate} bps")
+        val format = MediaFormat.createVideoFormat(MIME, cfg.width, cfg.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrate)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+        }
+        codec.setCallback(Callback(), Handler(thread.looper))
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        inputSurface = codec.createInputSurface()
+    }
+
+    fun start() = codec.start()
+
+    fun stop() {
+        try { codec.stop() } catch (e: Exception) { Log.w(TAG, "encoder stop: $e") }
+        codec.release()
+        inputSurface.release()
+        thread.quitSafely()
+    }
+
+    private inner class Callback : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit // surface input
+
+        override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            val buf = codec.getOutputBuffer(index)
+            val bytes = if (buf == null || info.size == 0) null else ByteArray(info.size).also {
+                buf.position(info.offset); buf.limit(info.offset + info.size); buf.get(it)
+            }
+            codec.releaseOutputBuffer(index, false)
+            if (bytes == null) return
+            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                // Cached, never sent on its own: the receiver wants SPS/PPS inside the IDR AU.
+                config = bytes
+                Log.i(TAG, "encoder: codec config ${bytes.size} B, first NAL type ${KeyframeHeaders.firstNalType(bytes)}")
+                return
+            }
+            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            var au = bytes
+            if (key) {
+                val (fixed, prepended) = KeyframeHeaders.ensure(bytes, config)
+                if (!headerPathLogged) {
+                    headerPathLogged = true
+                    Log.i(TAG, if (prepended) {
+                        "encoder: first keyframe starts with NAL ${KeyframeHeaders.firstNalType(bytes)}; " +
+                            "KEY_PREPEND_HEADER_TO_SYNC_FRAMES not honoured -> prepending cached SPS/PPS"
+                    } else {
+                        "encoder: first keyframe starts with NAL ${KeyframeHeaders.firstNalType(fixed)}; " +
+                            "KEY_PREPEND_HEADER_TO_SYNC_FRAMES honoured -> sending keyframes as-is"
+                    })
+                }
+                if (KeyframeHeaders.firstNalType(fixed) != 7) Log.w(TAG, "encoder: keyframe without SPS (no config yet)")
+                au = fixed
+            }
+            onAccessUnit(au, info.presentationTimeUs, key)
+        }
+
+        override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+            Log.e(TAG, "encoder error", e)
+        }
+
+        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+            Log.i(TAG, "encoder: output format $format")
+        }
+    }
+
+    private fun pickCodec(): String {
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+            info.isEncoder && info.isHardwareAccelerated &&
+                info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
+        }
+        Log.i(TAG, "encoder: hardware AVC encoders: ${infos.joinToString { it.name }}")
+        return infos.firstOrNull()?.name ?: throw IllegalStateException("no hardware H.264 encoder")
+    }
+}
+
+/** Shapes keyframe access units as SPS, PPS, IDR. Pure; unit-tested. */
+internal object KeyframeHeaders {
+    private val START = byteArrayOf(0, 0, 0, 1)
+
+    fun firstNalType(au: ByteArray): Int =
+        AnnexB.splitNals(au).firstOrNull()?.let { it[0].toInt() and 0x1F } ?: -1
+
+    /**
+     * Returns the keyframe AU with any access unit delimiters removed and, if it does not
+     * already begin with an SPS, the cached [config] (SPS+PPS) prepended. The boolean is true
+     * when [config] was prepended.
+     */
+    fun ensure(au: ByteArray, config: ByteArray?): Pair<ByteArray, Boolean> {
+        val nals = AnnexB.splitNals(au)
+        val hasAud = nals.any { (it[0].toInt() and 0x1F) == 9 }
+        val kept = if (hasAud) nals.filter { (it[0].toInt() and 0x1F) != 9 } else nals
+        val startsWithSps = kept.firstOrNull()?.let { (it[0].toInt() and 0x1F) == 7 } == true
+        if (startsWithSps || config == null) {
+            return (if (hasAud) join(kept) else au) to false
+        }
+        return (config + join(kept)) to true
+    }
+
+    private fun join(nals: List<ByteArray>): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        for (n in nals) { out.write(START); out.write(n) }
+        return out.toByteArray()
+    }
+}

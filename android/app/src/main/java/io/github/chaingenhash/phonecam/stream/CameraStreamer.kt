@@ -1,0 +1,154 @@
+package io.github.chaingenhash.phonecam.stream
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.util.Range
+import io.github.chaingenhash.phonecam.rtp.RtpPacketizer
+import java.util.concurrent.Executor
+import kotlin.random.Random
+
+/** Wires back camera -> hardware H.264 encoder -> RTP packetizer -> UDP sender. */
+class CameraStreamer(
+    private val ctx: Context,
+    private val cfg: StreamConfig,
+    private val onStatus: (String) -> Unit = {},
+    private val onFatal: (String) -> Unit = {},
+) {
+    private val camThread = HandlerThread("phonecam-camera").apply { start() }
+    private val camHandler = Handler(camThread.looper)
+    private val camExecutor = Executor { camHandler.post(it) }
+    private var encoder: H264Encoder? = null
+    private var sender: UdpSender? = null
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    @Volatile private var stopped = false
+
+    // Stats; touched only on the encoder thread.
+    private var windowStartMs = 0L
+    private var windowFrames = 0
+    private var windowBytes = 0L
+
+    fun start() {
+        val ssrc = Random.nextInt()
+        val packetizer = RtpPacketizer(ssrc)
+        val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
+        Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
+        try {
+            val enc = H264Encoder(cfg) { au, ptsUs, _ ->
+                val packets = packetizer.packetize(au, ptsUs * 90 / 1000)
+                udp.send(packets)
+                countFrame(au.size)
+            }
+            encoder = enc
+            enc.start()
+            openCamera(enc)
+        } catch (e: Exception) {
+            stop() // release whatever was created before rethrowing
+            throw e
+        }
+    }
+
+    fun stop() {
+        if (stopped) return
+        stopped = true
+        Log.i(TAG, "streamer: stop")
+        // Close the camera on its own thread and wait, so the encoder surface is no longer a target.
+        val done = java.util.concurrent.CountDownLatch(1)
+        camHandler.post {
+            try { session?.stopRepeating() } catch (_: Exception) {}
+            session?.close(); session = null
+            camera?.close(); camera = null
+            done.countDown()
+        }
+        done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        camThread.quitSafely()
+        encoder?.stop(); encoder = null
+        sender?.close(); sender = null
+    }
+
+    private fun countFrame(size: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (windowStartMs == 0L) windowStartMs = now
+        windowFrames++
+        windowBytes += size
+        val elapsed = now - windowStartMs
+        if (elapsed >= 5000) {
+            val fps = windowFrames * 1000.0 / elapsed
+            val kbps = windowBytes * 8.0 / elapsed
+            val status = "%.1f fps, %.0f kbps, %d AUs dropped at UDP queue".format(fps, kbps, sender?.droppedAccessUnits ?: 0)
+            Log.i(TAG, "stats: $status")
+            onStatus(status)
+            windowStartMs = now; windowFrames = 0; windowBytes = 0
+        }
+    }
+
+    private fun pickBackCamera(mgr: CameraManager): String {
+        val backs = mgr.cameraIdList.filter {
+            mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        }
+        val best = backs.maxByOrNull { id ->
+            val px = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            if (px == null) 0L else px.width.toLong() * px.height
+        } ?: throw IllegalStateException("no back camera")
+        Log.i(TAG, "camera: back cameras ${backs.joinToString()}, using $best")
+        return best
+    }
+
+    @SuppressLint("MissingPermission") // granted before the service is started
+    private fun openCamera(enc: H264Encoder) {
+        val mgr = ctx.getSystemService(CameraManager::class.java)
+        val id = pickBackCamera(mgr)
+        val ranges = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        Log.i(TAG, "camera: AE fps ranges ${ranges?.joinToString()}")
+        mgr.openCamera(id, camExecutor, object : CameraDevice.StateCallback() {
+            override fun onOpened(device: CameraDevice) {
+                if (stopped) { device.close(); return }
+                camera = device
+                val outputs = listOf(OutputConfiguration(enc.inputSurface))
+                device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, camExecutor,
+                    object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(s: CameraCaptureSession) {
+                            if (stopped) { s.close(); return }
+                            session = s
+                            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(enc.inputSurface)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
+                            }.build()
+                            s.setRepeatingRequest(req, null, camHandler)
+                            Log.i(TAG, "camera: capturing")
+                        }
+
+                        override fun onConfigureFailed(s: CameraCaptureSession) = fail("camera: session configure failed")
+                    }))
+            }
+
+            override fun onDisconnected(device: CameraDevice) {
+                device.close(); camera = null
+                fail("camera: disconnected")
+            }
+
+            override fun onError(device: CameraDevice, error: Int) {
+                device.close(); camera = null
+                fail("camera: error $error")
+            }
+        })
+    }
+
+    private fun fail(msg: String) {
+        Log.e(TAG, msg)
+        if (!stopped) onFatal(msg)
+    }
+
+    private companion object { const val TAG = "phonecam" }
+}
