@@ -22,6 +22,15 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import io.github.chaingenhash.phonecam.ready.setupRows
+import io.github.chaingenhash.phonecam.ready.lastBootText
+import io.github.chaingenhash.phonecam.ready.SetupState
+import io.github.chaingenhash.phonecam.ready.SetupRow
+import io.github.chaingenhash.phonecam.ready.SetupItem
+import android.widget.ScrollView
+import android.provider.Settings
+import android.os.PowerManager
+import android.net.Uri
 
 /**
  * Status line, paired PC, **Pair new PC** (2-min pairing mode: once a PC runs
@@ -38,6 +47,10 @@ class MainActivity : Activity() {
     private lateinit var codeLabel: TextView
     private lateinit var codeInput: EditText
     private lateinit var codeButton: Button
+    private lateinit var setupView: LinearLayout
+    private lateinit var lastBootView: TextView
+    private var shownRows: List<SetupRow>? = null
+    private val isMiui by lazy { miuiVersion().isNotEmpty() }
     /** The code request currently on screen (to reset the field when a new one appears). */
     private var shownAsk: Any? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -78,11 +91,16 @@ class MainActivity : Activity() {
             text = "Pair"
             setOnClickListener { submitCode() }
         }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            addView(statusView); addView(pairedView); addView(pairButton); addView(forgetButton)
-            addView(codeLabel); addView(codeInput); addView(codeButton)
+        setupView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, pad, 0, 0) }
+        lastBootView = TextView(this).apply { setPadding(0, pad / 2, 0, 0) }
+        setContentView(ScrollView(this).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, pad, pad, pad)
+                addView(statusView); addView(pairedView); addView(pairButton); addView(forgetButton)
+                addView(codeLabel); addView(codeInput); addView(codeButton)
+                addView(setupView); addView(lastBootView)
+            })
         })
         handleIntent(intent, launch = true)
     }
@@ -196,6 +214,7 @@ class MainActivity : Activity() {
                 getSystemService(InputMethodManager::class.java)?.showSoftInput(codeInput, 0)
             }
         }
+        renderSetup()
         codeLabel.text = when {
             ask != null && ask.failedAttempts > 0 ->
                 "Wrong code (${ask.failedAttempts} of 3 attempts used). Type the code shown on ${ask.pcName}:"
@@ -203,6 +222,60 @@ class MainActivity : Activity() {
             left != null -> "Pairing mode: run  phonecam pair  on the PC"
             else -> ""
         }
+    }
+
+    /** Start-at-boot checklist; rows rebuilt only when they change. */
+    private fun renderSetup() {
+        val rows = setupRows(
+            isMiui,
+            Settings.canDrawOverlays(this),
+            getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true,
+        )
+        lastBootView.text = lastBootText(prefs.lastBoot, System.currentTimeMillis())
+        if (rows == shownRows) return
+        shownRows = rows
+        setupView.removeAllViews()
+        setupView.addView(TextView(this).apply {
+            text = "Start after reboot - one-time settings:"
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        for (row in rows) {
+            val mark = when (row.state) { SetupState.OK -> "✓"; SetupState.MISSING -> "✗"; SetupState.CHECK -> "?" }
+            setupView.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(this@MainActivity).apply { text = "$mark  ${row.label}" },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(Button(this@MainActivity).apply {
+                    text = "Open"
+                    setOnClickListener { openSetting(row.item) }
+                })
+            })
+        }
+    }
+
+    private fun openSetting(item: SetupItem) {
+        val pkg = Uri.parse("package:$packageName")
+        val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+        val intent = when (item) {
+            SetupItem.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkg)
+            SetupItem.BATTERY -> details
+            SetupItem.MIUI_AUTOSTART, SetupItem.MIUI_BACKGROUND_POPUPS, SetupItem.MIUI_LOCK_SCREEN ->
+                Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", packageName)
+        }
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "setup: cannot open $item settings ($e); opening app details")
+            try { startActivity(details) } catch (e2: Exception) { Log.w(TAG, "setup: no app details screen: $e2") }
+        }
+    }
+
+    /** `ro.miui.ui.version.name`, empty when not MIUI (or unreadable). */
+    private fun miuiVersion(): String = try {
+        ProcessBuilder("getprop", "ro.miui.ui.version.name").start().inputStream.bufferedReader().readText().trim()
+    } catch (e: Exception) {
+        ""
     }
 
     private companion object { const val TAG = "phonecam" }
