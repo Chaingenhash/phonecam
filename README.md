@@ -164,6 +164,8 @@ Build: `cd android && ./gradlew assembleRelease` → `android/app/build/outputs/
 
 **Back up `release.jks` and its passwords** (e.g. in a password manager). Android only installs an update signed with the same key: without it, anyone who has your APK must uninstall it (and pair again) before installing a newer one.
 
+Give friends the APK together with [docs/INSTALL-phone.md](docs/INSTALL-phone.md) (phone setup in plain language).
+
 The debug build installs as a separate app, "phonecam (debug)", so both can be on the same phone; each is paired on its own.
 
 Open **phonecam** on the phone and grant **Camera** and **Notifications** when asked. The app enters ready mode: a foreground service listens for the PC on TCP port 5005 and advertises itself over mDNS (`_phonecam._tcp`); the camera stays closed until the paired PC asks for video. A notification shows the state: "Not paired", "Ready" or "Streaming to <PC>". Open the app once after every phone reboot (Android only lets a camera service start while the app is visible).
