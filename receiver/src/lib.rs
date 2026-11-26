@@ -1,6 +1,7 @@
 pub mod control;
 pub mod decode;
 pub mod depacketize;
+pub mod ondemand;
 pub mod packetize;
 pub mod pipeline;
 pub mod rtp;
