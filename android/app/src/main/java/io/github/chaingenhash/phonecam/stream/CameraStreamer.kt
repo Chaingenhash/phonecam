@@ -22,14 +22,17 @@ import kotlin.random.Random
 
 /**
  * Wires back camera -> hardware H.264 encoder -> RTP packetizer -> UDP sender.
- * [onCapturing] runs (on the camera thread) once frames flow, with the RTP SSRC.
+ * [onCapturing] runs (on the encoder thread) once the first frame is encoded, with the RTP SSRC
+ * and whether that frame's timestamp is on the realtime clock (else monotonic; see [ClockDomain]).
+ * [clockGuess] is the sensor's timestamp source, used if the frame fits neither clock.
  */
 class CameraStreamer(
     private val ctx: Context,
     private val cfg: StreamConfig,
     private val onStatus: (String) -> Unit = {},
     private val onFatal: (String) -> Unit = {},
-    private val onCapturing: (ssrc: Int) -> Unit = {},
+    private val clockGuess: Boolean = false,
+    private val onCapturing: (ssrc: Int, realtime: Boolean) -> Unit = { _, _ -> },
 ) {
     private val camThread = HandlerThread("phonecam-camera").apply { start() }
     private val camHandler = Handler(camThread.looper)
@@ -48,6 +51,8 @@ class CameraStreamer(
     fun counters(): StreamCounters =
         StreamCounters(totalFrames.get(), totalBytes.get(), sender?.droppedAccessUnits ?: 0L)
 
+    // Touched only on the encoder thread.
+    private var firstFrameSeen = false
     // Stats; touched only on the encoder thread.
     private var windowStartMs = 0L
     private var windowFrames = 0
@@ -59,6 +64,15 @@ class CameraStreamer(
         Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
         try {
             val enc = H264Encoder(cfg, onAccessUnit = { au, ptsUs, isKey ->
+                if (!firstFrameSeen) {
+                    firstFrameSeen = true
+                    val monoUs = System.nanoTime() / 1000
+                    val rtUs = SystemClock.elapsedRealtimeNanos() / 1000
+                    val realtime = ClockDomain.pickRealtime(ptsUs, monoUs, rtUs, clockGuess)
+                    Log.i(TAG, "clock: first frame pts $ptsUs us, monotonic $monoUs us, realtime $rtUs us " +
+                        "-> ${PhoneClock.clockName(realtime)} (sensor says ${PhoneClock.clockName(clockGuess)})")
+                    onCapturing(ssrc, realtime)
+                }
                 val packets = packetizer.packetize(au, ptsUs * 90 / 1000)
                 udp.send(packets, isKey)
                 countFrame(au.size)
@@ -136,7 +150,6 @@ class CameraStreamer(
                                     }.build()
                                     s.setRepeatingRequest(req, null, camHandler)
                                     Log.i(TAG, "camera: capturing")
-                                    onCapturing(ssrc)
                                 } catch (e: Exception) {
                                     fail("camera: cannot start capture: $e")
                                 }
@@ -183,10 +196,12 @@ internal fun backCameraId(mgr: CameraManager): String {
 }
 
 /**
- * The clock of the camera's frame timestamps (and so of the RTP timestamps):
- * `pong.phone_us` must be read on it, and `started.clock` names it.
+ * The clock of the encoder's frame timestamps (and so of the RTP timestamps):
+ * `pong.phone_us` must be read on it, and `started.clock` names it. [realtime] starts as the
+ * sensor's SENSOR_INFO_TIMESTAMP_SOURCE (a guess) and is set from the first encoded frame of a
+ * stream (see [ClockDomain]) before `started` goes out.
  */
-class PhoneClock(val realtime: Boolean) {
+class PhoneClock(@Volatile var realtime: Boolean) {
     /** `"realtime"` (elapsedRealtimeNanos, counts deep sleep) or `"monotonic"` (System.nanoTime). */
     val name: String get() = clockName(realtime)
 

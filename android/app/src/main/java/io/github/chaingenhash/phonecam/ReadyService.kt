@@ -51,7 +51,10 @@ import java.security.SecureRandom
  */
 class ReadyService : Service() {
     private lateinit var prefs: Prefs
+    /** Pongs read it; set from each stream's first frame (ctl thread). */
     private lateinit var clock: PhoneClock
+    /** SENSOR_INFO_TIMESTAMP_SOURCE: the guess when a frame fits neither clock. */
+    private var sensorRealtime = false
     private lateinit var server: ControlServer
     private lateinit var advertiser: Advertiser
     private val ctlThread = HandlerThread("phonecam-ready").apply { start() }
@@ -88,7 +91,8 @@ class ReadyService : Service() {
         instance = this
         prefs = Prefs(this)
         clock = PhoneClock.forBackCamera(this)
-        Log.i(TAG, "ready: phone_id ${prefs.phoneId}, camera clock ${clock.name}")
+        sensorRealtime = clock.realtime
+        Log.i(TAG, "ready: phone_id ${prefs.phoneId}, camera clock ${clock.name} (sensor; checked on the first frame)")
         server = ControlServer(
             sessionFactory = ::newSession,
             onAction = ::onAction,
@@ -204,7 +208,8 @@ class ReadyService : Service() {
             streamer = CameraStreamer(
                 this, cfg,
                 onFatal = { msg -> onCtl { cameraFailed(gen, msg) } },
-                onCapturing = { ssrc -> onCtl { cameraCapturing(gen, ssrc) } },
+                clockGuess = sensorRealtime,
+                onCapturing = { ssrc, realtime -> onCtl { cameraCapturing(gen, ssrc, realtime) } },
             ).also { it.start() }
         } catch (e: Exception) {
             Log.e(TAG, "ready: cannot start the camera", e)
@@ -213,11 +218,15 @@ class ReadyService : Service() {
         updateStatus()
     }
 
-    private fun cameraCapturing(gen: Long, ssrc: Int) {
-        val st = tracker.started(gen, ssrc, clock.name) ?: return
+    /** The first frame of generation [gen] is encoded; its timestamps are on [realtime] or monotonic. */
+    private fun cameraCapturing(gen: Long, ssrc: Int, realtime: Boolean) {
+        val st = tracker.started(gen, ssrc, PhoneClock.clockName(realtime)) ?: return
+        // Before `started` goes out: every pong from now on is on the stream's clock.
+        if (clock.realtime != realtime) Log.i(TAG, "ready: pong clock now ${PhoneClock.clockName(realtime)} (was ${clock.name})")
+        clock.realtime = realtime
         cameraState = st
         server.controller()?.takeIf { it.ip == st.start?.peerIp }
-            ?.call { s -> s.onCameraStarted(ssrc, clock.name).also { s.camera = st } }
+            ?.call { s -> s.onCameraStarted(ssrc, st.clock).also { s.camera = st } }
         server.refreshCamera()
         prevCounters = streamer?.counters() ?: StreamCounters(0, 0, 0)
         prevStatsAt = SystemClock.elapsedRealtime()
