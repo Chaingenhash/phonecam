@@ -111,26 +111,38 @@ class CameraStreamer(
         val id = pickBackCamera(mgr)
         val ranges = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         Log.i(TAG, "camera: AE fps ranges ${ranges?.joinToString()}")
+        if (!hasFixedFpsRange(ranges?.map { it.lower to it.upper }, cfg.fps)) {
+            Log.w(TAG, "camera: no fixed [${cfg.fps},${cfg.fps}] AE range advertised; the request may be rejected or frame rate may vary")
+        }
         mgr.openCamera(id, camExecutor, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 if (stopped) { device.close(); return }
                 camera = device
-                val outputs = listOf(OutputConfiguration(enc.inputSurface))
-                device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, camExecutor,
-                    object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            if (stopped) { s.close(); return }
-                            session = s
-                            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                addTarget(enc.inputSurface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
-                            }.build()
-                            s.setRepeatingRequest(req, null, camHandler)
-                            Log.i(TAG, "camera: capturing")
-                        }
+                // These run on the camera thread: an exception here would crash the app, so report it instead.
+                try {
+                    val outputs = listOf(OutputConfiguration(enc.inputSurface))
+                    device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, camExecutor,
+                        object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(s: CameraCaptureSession) {
+                                if (stopped) { s.close(); return }
+                                session = s
+                                try {
+                                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                        addTarget(enc.inputSurface)
+                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
+                                    }.build()
+                                    s.setRepeatingRequest(req, null, camHandler)
+                                    Log.i(TAG, "camera: capturing")
+                                } catch (e: Exception) {
+                                    fail("camera: cannot start capture: $e")
+                                }
+                            }
 
-                        override fun onConfigureFailed(s: CameraCaptureSession) = fail("camera: session configure failed")
-                    }))
+                            override fun onConfigureFailed(s: CameraCaptureSession) = fail("camera: session configure failed")
+                        }))
+                } catch (e: Exception) {
+                    fail("camera: cannot create capture session: $e")
+                }
             }
 
             override fun onDisconnected(device: CameraDevice) {
@@ -152,3 +164,7 @@ class CameraStreamer(
 
     private companion object { const val TAG = "phonecam" }
 }
+
+/** True if the camera advertises the fixed AE target range [fps, fps]. */
+internal fun hasFixedFpsRange(ranges: List<Pair<Int, Int>>?, fps: Int): Boolean =
+    ranges?.any { (lo, hi) -> lo == fps && hi == fps } ?: false

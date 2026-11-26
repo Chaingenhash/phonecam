@@ -80,11 +80,16 @@ class H264Encoder(
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit // surface input
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            val buf = codec.getOutputBuffer(index)
-            val bytes = if (buf == null || info.size == 0) null else ByteArray(info.size).also {
-                buf.position(info.offset); buf.limit(info.offset + info.size); buf.get(it)
+            val bytes = try {
+                val buf = codec.getOutputBuffer(index)
+                (if (buf == null || info.size == 0) null else ByteArray(info.size).also {
+                    buf.position(info.offset); buf.limit(info.offset + info.size); buf.get(it)
+                }).also { codec.releaseOutputBuffer(index, false) }
+            } catch (e: IllegalStateException) {
+                // A callback already queued when stop() ran sees a stopped/released codec; not an error.
+                Log.d(TAG, "encoder: output after stop ignored: $e")
+                return
             }
-            codec.releaseOutputBuffer(index, false)
             if (bytes == null) return
             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                 // Cached, never sent on its own: the receiver wants SPS/PPS inside the IDR AU.

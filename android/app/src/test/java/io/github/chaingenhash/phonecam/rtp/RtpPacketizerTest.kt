@@ -99,4 +99,17 @@ class RtpPacketizerTest {
         val all = pkts.fold(ByteArray(0)) { a, p -> a + p }
         assertEquals(0xCEF0980C0484355CuL.toLong(), fnv1a64(all))
     }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsPayloadTooSmallForFuA() {
+        RtpPacketizer(ssrc = 1, maxPayload = 2)
+    }
+
+    @Test
+    fun smallestPayloadStillFragments() {
+        val au = nalAu(0x65, 5)
+        val pkts = RtpPacketizer(ssrc = 1, maxPayload = 3, initialSeq = 0).packetize(au, 0)
+        // 4 body bytes after the NAL header, 1 per FU-A packet.
+        assertEquals(4, pkts.size)
+    }
 }

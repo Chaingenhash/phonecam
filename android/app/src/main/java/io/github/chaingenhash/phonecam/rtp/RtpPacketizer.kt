@@ -9,6 +9,11 @@ class RtpPacketizer(
     private val maxPayload: Int = 1200,
     initialSeq: Int = Random.nextInt(0, 65536),
 ) {
+    init {
+        // FU-A needs 2 header bytes plus at least 1 byte of NAL body per packet.
+        require(maxPayload >= 3) { "maxPayload must be at least 3, got $maxPayload" }
+    }
+
     private var seq = initialSeq and 0xFFFF
 
     /** Marker bit is set only on the last packet; sequence advances once per packet. */
