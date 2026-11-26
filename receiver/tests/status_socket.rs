@@ -625,3 +625,58 @@ fn cli_status_says_when_consumers_are_unknown() {
         "{consumer}"
     );
 }
+
+#[test]
+fn pair_with_reports_code_then_paired() {
+    let phone = FakePhone::spawn(None, true);
+    let dir = tmpdir("pairwith");
+    let d = daemon::spawn(daemon_cfg(&phone, dir.join("pairing.json")), None, NullSink).unwrap();
+    let sender = d.sender();
+    let codes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = codes.clone();
+    let t = std::thread::spawn(move || {
+        sender.pair_with(None, |c| seen.lock().unwrap().push(c.to_string()), || false)
+    });
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
+    assert!(wait_until(Duration::from_secs(3), || !codes
+        .lock()
+        .unwrap()
+        .is_empty()));
+    let code = codes.lock().unwrap()[0].clone();
+    assert!(
+        code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()),
+        "{code}"
+    );
+    assert_eq!(phone.enter_code(&code), CodeEntry::Confirmed);
+    assert_eq!(
+        t.join().unwrap(),
+        StatusReply::Paired {
+            phone_name: "FakePhone".into()
+        }
+    );
+    d.shutdown();
+}
+
+#[test]
+fn pair_with_cancel_aborts() {
+    let phone = FakePhone::spawn(None, true);
+    let dir = tmpdir("pairwithcancel");
+    let d = daemon::spawn(daemon_cfg(&phone, dir.join("pairing.json")), None, NullSink).unwrap();
+    let sender = d.sender();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let t = std::thread::spawn(move || {
+        sender.pair_with(
+            None,
+            |_| {},
+            || flag.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(phone.wait_received(Duration::from_secs(3), |m| {
+        *m == phonecam::control::proto::Msg::PairAbort
+    }));
+    assert!(matches!(t.join().unwrap(), StatusReply::Error { .. }));
+    d.shutdown();
+}

@@ -1,0 +1,3 @@
+// phonecam.exe resources: icon (id 1) and manifest (common controls v6, DPI aware).
+1 ICON "phonecam.ico"
+1 24 "phonecam.manifest"

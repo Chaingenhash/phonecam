@@ -814,14 +814,20 @@ impl DaemonSender {
             .unwrap_or_else(|_| error("the daemon did not answer"))
     }
 
-    #[cfg(target_os = "linux")]
-    /// `pair` over the status socket: `show_code` goes to the client as an
-    /// interim reply, then this waits for the final one (`paired` / `error`).
-    /// The pairing is cancelled if the client leaves meanwhile.
-    pub fn pair(&self, req: StatusRequest, conn: &status::ClientConn) -> StatusReply {
+    /// Pair with a phone: `on_code` gets the code to type on the phone, then
+    /// this waits for the final reply (`paired` / `error`). Returns early with
+    /// `phones` (several found) or `error`. `cancelled` is polled every
+    /// 200 ms; true aborts the pairing.
+    pub fn pair_with(
+        &self,
+        phone_id: Option<String>,
+        mut on_code: impl FnMut(&str),
+        cancelled: impl Fn() -> bool,
+    ) -> StatusReply {
         // Dropping `alive` tells the worker its client left.
         let (alive, closed) = mpsc::channel::<()>();
         let (tx, rx) = mpsc::channel();
+        let req = StatusRequest::Pair { phone_id };
         if self
             .0
             .send(ShellInput::Request(req, tx, Some(closed)))
@@ -832,21 +838,19 @@ impl DaemonSender {
         let first = rx
             .recv_timeout(PAIR_REPLY_TIMEOUT)
             .unwrap_or_else(|_| error("the daemon did not answer"));
-        if !matches!(first, StatusReply::ShowCode { .. }) {
+        let StatusReply::ShowCode { code } = &first else {
             return first;
-        }
-        if conn.send(&first).is_err() {
-            return error("client gone"); // dropping `alive` cancels the pairing
-        }
+        };
+        on_code(code);
         let end = Instant::now() + PAIR_CODE_WAIT + PAIR_REPLY_TIMEOUT;
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => return r,
                 Err(RecvTimeoutError::Disconnected) => return error("the pairing ended"),
                 Err(RecvTimeoutError::Timeout) => {
-                    if conn.peer_closed() {
+                    if cancelled() {
                         drop(alive);
-                        return error("client gone");
+                        return error("pairing cancelled");
                     }
                     if Instant::now() >= end {
                         return error("the daemon did not answer");
@@ -854,6 +858,31 @@ impl DaemonSender {
                 }
             }
         }
+    }
+
+    /// `pair` over the status socket: `show_code` goes to the client as an
+    /// interim reply, then the final one is returned. The pairing is
+    /// cancelled if the client leaves meanwhile.
+    #[cfg(target_os = "linux")]
+    pub fn pair(&self, req: StatusRequest, conn: &status::ClientConn) -> StatusReply {
+        let StatusRequest::Pair { phone_id } = req else {
+            return self.request(req, None);
+        };
+        let gone = std::cell::Cell::new(false);
+        let r = self.pair_with(
+            phone_id,
+            |code| {
+                let show = StatusReply::ShowCode { code: code.into() };
+                if conn.send(&show).is_err() {
+                    gone.set(true);
+                }
+            },
+            || gone.get() || conn.peer_closed(),
+        );
+        if gone.get() || conn.peer_closed() {
+            return error("client gone");
+        }
+        r
     }
 }
 

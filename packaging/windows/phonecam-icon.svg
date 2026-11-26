@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="24 24 60 60">
+  <!-- Same camera glyph as the Android launcher icon (ic_launcher_foreground.xml). -->
+  <rect x="24" y="24" width="60" height="60" rx="12" fill="#1F2A44"/>
+  <path fill="#FFFFFF" d="M36,40 L45,40 L48,35 L60,35 L63,40 L72,40 Q76,40 76,44 L76,70 Q76,74 72,74 L36,74 Q32,74 32,70 L32,44 Q32,40 36,40 Z"/>
+  <circle cx="54" cy="57" r="11" fill="#1F2A44"/>
+  <circle cx="54" cy="57" r="6" fill="#FFFFFF"/>
+</svg>

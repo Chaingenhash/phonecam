@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod daemon_cfg;
 pub mod decode;
 pub mod depacketize;
+pub mod desktop;
 pub mod discovery;
 pub mod latency;
 pub mod level;

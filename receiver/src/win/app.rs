@@ -5,14 +5,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use log::{error, info, warn};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 use windows_core::HSTRING;
 
 use super::shm_sink::{watch_consumers, SharedMemSink};
 use super::vcam::VirtualCamera;
-use super::{instance, logging};
+use super::{instance, logging, tray};
 use crate::config::{config_path, load_config, pairing_path, Config};
 use crate::daemon::{self, load_pairing_or_unpaired, DaemonHandle, DaemonSender};
 use crate::daemon_cfg::{daemon_config, Overrides};
@@ -88,7 +86,8 @@ pub fn run() {
     logging::init();
     info!("phonecam {} starting", env!("CARGO_PKG_VERSION"));
     let Some(_instance) = instance::acquire() else {
-        info!("already running");
+        info!("already running: asking it to show its status");
+        tray::signal_running_instance();
         return;
     };
     let _camera = VirtualCamera::register().unwrap_or_else(|e| {
@@ -99,13 +98,8 @@ pub fn run() {
     let config = config_path()
         .and_then(|p| load_config(&p))
         .unwrap_or_else(|e| fatal(&format!("phonecam settings are invalid:\n\n{e:#}")));
-    let _daemon = Daemon::start(&config)
+    let daemon = Daemon::start(&config)
         .unwrap_or_else(|e| fatal(&format!("phonecam could not start:\n\n{e:#}")));
-    unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    tray::run(daemon);
+    info!("quit");
 }
