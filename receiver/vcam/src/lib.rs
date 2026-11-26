@@ -13,6 +13,7 @@ mod attrs;
 mod frames;
 mod log;
 mod register;
+mod shm;
 mod source;
 mod stream;
 

@@ -19,6 +19,7 @@ run() {
         -e CARGO_HOME=/cargo-home \
         -e CARGO_TARGET_DIR=/src/receiver/target \
         -e HOME=/tmp \
+        -e CXXSTDLIB=static=stdc++ \
         -w /src/receiver \
         "$image" "$@"
 }

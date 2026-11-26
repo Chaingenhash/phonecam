@@ -7,4 +7,5 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix \
  && update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix \
+ && ln -s "$(ls -d /usr/lib/gcc/x86_64-w64-mingw32/*-posix)" /opt/mingw-gcc \
  && rustup target add x86_64-pc-windows-gnu

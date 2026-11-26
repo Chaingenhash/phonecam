@@ -1,5 +1,5 @@
 //! Where the stream's pixels come from.
-use crate::log;
+use crate::{log, shm};
 
 /// The size to advertise: `%ProgramData%\phonecam\output-size.txt`, written
 /// by phonecam.exe; 1280x720 when missing or invalid.
@@ -10,17 +10,65 @@ pub fn output_size() -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
-/// A test pattern (grey, a white bar sweeping left to right): NV12 into `buf`
-/// (`w*h*3/2` bytes, rows of `w` bytes).
-pub fn pattern(frame: u64, w: usize, h: usize, buf: &mut [u8]) {
-    let (y, uv) = buf.split_at_mut(w * h);
-    y.fill(90);
-    uv.fill(128);
-    let bar = w / 16;
-    let x0 = ((frame as usize) * 8) % w.max(1);
-    for row in y.chunks_exact_mut(w) {
-        for px in row.iter_mut().skip(x0).take(bar) {
-            *px = 235;
+/// Fills `buf` (NV12, `w`x`h`) with the next frame: the newest one from
+/// phonecam.exe when it has this size; otherwise `buf` keeps the last frame
+/// delivered, or black before any.
+pub struct Feed {
+    have_frame: bool,
+    scratch: Vec<u8>,
+    last_seq: u64,
+    logged_mismatch: bool,
+}
+
+impl Feed {
+    pub fn new() -> Feed {
+        Feed {
+            have_frame: false,
+            scratch: Vec::new(),
+            last_seq: 0,
+            logged_mismatch: false,
         }
+    }
+
+    pub fn next(&mut self, w: usize, h: usize, buf: &mut [u8]) {
+        let Some(sh) = shm::shared() else {
+            return self.fallback(buf, w, h);
+        };
+        sh.heartbeat(shm::now_ms());
+        match sh.read_frame(&mut self.scratch) {
+            Some(info) if info.width as usize == w && info.height as usize == h => {
+                if info.seq != self.last_seq {
+                    buf.copy_from_slice(&self.scratch[..buf.len()]);
+                    self.last_seq = info.seq;
+                    self.have_frame = true;
+                }
+            }
+            Some(info) => {
+                if !self.logged_mismatch {
+                    log::line(&format!(
+                        "frame {}x{} does not match stream {w}x{h}",
+                        info.width, info.height
+                    ));
+                    self.logged_mismatch = true;
+                }
+                self.fallback(buf, w, h)
+            }
+            None => self.fallback(buf, w, h),
+        }
+    }
+
+    fn fallback(&mut self, buf: &mut [u8], w: usize, h: usize) {
+        if !self.have_frame {
+            let (y, uv) = buf.split_at_mut(w * h);
+            y.fill(16);
+            uv.fill(128);
+        }
+    }
+}
+
+/// Tell phonecam.exe how many streams are running.
+pub fn set_consumers(n: u32) {
+    if let Some(sh) = shm::shared() {
+        sh.set_consumers(n, shm::now_ms());
     }
 }

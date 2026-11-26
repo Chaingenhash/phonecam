@@ -31,3 +31,20 @@
   duration 333333) showing the moving test bar. ffmpeg warned its real-time
   buffer was full: samples are produced as fast as Frame Server requests them
   (no pacing in the DLL, same as VCamSample); watch for this with real apps.
+
+## Frames across sessions (Task 5)
+
+- The DLL creates `Global\phonecam-frames` with SDDL
+  `D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GRGW;;;IU)`; a process in the user's desktop
+  session (`vcam-feed.exe`, scheduled task, non-elevated) opens it and writes
+  frames; ffmpeg captures them. The broker-service fallback is not needed.
+- `MFCreateVirtualCamera` loads the DLL into the calling process too (a probe
+  source that shuts down at once), so the section may first be created there.
+- Consumer count seen by the app: 0 idle, 1 within a second of a capture
+  starting, back to 0 when it stops.
+- Without pacing Frame Server requests samples back to back (ffmpeg's dshow
+  buffer overflowed). The DLL now holds each sample to its 1/30 s slot:
+  ffmpeg reports exactly 30 fps, 150 frames in 5 s.
+- openh264 is C++: the cross build links libstdc++ statically
+  (`CXXSTDLIB=static=stdc++`, `-L /opt/mingw-gcc`); without it the exe needed
+  `libstdc++-6.dll` (STATUS_DLL_NOT_FOUND from the scheduled task).

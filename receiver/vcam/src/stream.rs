@@ -20,8 +20,10 @@ struct State {
     queue: Option<IMFMediaEventQueue>,
     source: Option<IMFMediaSource>,
     allocator: Option<IMFVideoSampleAllocatorEx>,
-    frame: u64,
+    feed: frames::Feed,
     buf: Vec<u8>,
+    /// When the last sample went out (pacing).
+    last: Option<std::time::Instant>,
 }
 
 #[implement(IMFMediaStream2, IKsControl, IMFAttributes)]
@@ -75,7 +77,8 @@ impl Stream {
                     queue: Some(MFCreateEventQueue()?),
                     source: None,
                     allocator: None,
-                    frame: 0,
+                    feed: frames::Feed::new(),
+                    last: None,
                     buf: Vec::new(),
                 }),
             })
@@ -134,6 +137,8 @@ impl Stream {
             )?;
         }
         st.state = MF_STREAM_STATE_RUNNING;
+        st.last = None;
+        frames::set_consumers(1);
         log::line(&format!("stream start {}x{}", self.width, self.height));
         Ok(())
     }
@@ -156,6 +161,7 @@ impl Stream {
             )?;
         }
         st.state = MF_STREAM_STATE_STOPPED;
+        frames::set_consumers(0);
         log::line("stream stop");
         Ok(())
     }
@@ -169,6 +175,7 @@ impl Stream {
             st.allocator = None;
             st.state = MF_STREAM_STATE_STOPPED;
         }
+        frames::set_consumers(0);
     }
 
     fn queue(&self) -> Result<IMFMediaEventQueue> {
@@ -190,9 +197,21 @@ impl Stream {
         };
         let (w, h) = (self.width as usize, self.height as usize);
         let st = &mut *st;
+        // Frame Server asks for the next sample as soon as one is delivered:
+        // hold each one until its 1/30 s slot, like a real sensor.
+        let period = std::time::Duration::from_micros(1_000_000 / FPS as u64);
+        if let Some(last) = st.last {
+            let due = last + period;
+            let now = std::time::Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            st.last = Some(due.max(now - period));
+        } else {
+            st.last = Some(std::time::Instant::now());
+        }
         st.buf.resize(w * h * 3 / 2, 0);
-        frames::pattern(st.frame, w, h, &mut st.buf);
-        st.frame += 1;
+        st.feed.next(w, h, &mut st.buf);
         unsafe {
             let sample = alloc.AllocateSample()?;
             sample.SetSampleTime(MFGetSystemTime())?;
