@@ -43,6 +43,8 @@ impl OnDemand {
                 self.blocked = false;
             }
             self.stop_at = None;
+            // An unanswered Stop must not suppress the next one.
+            self.stop_sent = false;
         } else if self.consumer_active {
             self.stop_at = Some(now + self.grace);
         }
@@ -71,11 +73,14 @@ impl OnDemand {
         self.streaming = false;
         self.start_sent = false;
         self.stop_sent = false;
+        self.stop_at = None;
         if !requested {
             self.blocked = true;
         }
     }
 
+    /// Only clears `blocked`; it never causes a Start by itself without an
+    /// active consumer (and a manual start with no consumer emits nothing).
     pub fn on_manual_start(&mut self) {
         self.blocked = false;
     }
@@ -91,6 +96,7 @@ impl OnDemand {
             && !self.stop_sent
             && self.stop_at.is_some_and(|at| now >= at)
         {
+            self.stop_at = None;
             self.stop_sent = true;
             return Some(Command::Stop);
         }
@@ -147,7 +153,11 @@ mod tests {
         for (i, c) in [1, 0, 1, 0, 1].iter().enumerate() {
             let now = t + s(i as u64 * 5);
             m.on_usage(*c, now);
-            cmds.extend(m.poll(now));
+            let c = m.poll(now);
+            if c == Some(Command::Start) {
+                m.on_phone_started();
+            }
+            cmds.extend(c);
         }
         cmds.extend(m.poll(t + s(23)));
         assert_eq!(cmds, vec![Command::Start]);
@@ -239,5 +249,64 @@ mod tests {
         m.on_usage(0, t + s(1));
         assert_eq!(m.poll(t + s(11)), Some(Command::Stop));
         assert_eq!(m.poll(t + s(30)), None);
+    }
+
+    #[test]
+    fn unanswered_stop_then_reuse_stops_again() {
+        let (mut m, t) = ready();
+        m.on_usage(1, t);
+        m.poll(t);
+        m.on_phone_started();
+        m.on_usage(0, t);
+        assert_eq!(m.poll(t + s(10)), Some(Command::Stop));
+        m.on_usage(1, t + s(11));
+        assert_eq!(m.poll(t + s(11)), None);
+        m.on_usage(0, t + s(12));
+        assert_eq!(m.poll(t + s(21)), None);
+        assert_eq!(m.poll(t + s(22)), Some(Command::Stop));
+    }
+
+    #[test]
+    fn manual_start_without_consumer_emits_nothing() {
+        let (mut m, t) = ready();
+        m.on_manual_start();
+        assert_eq!(m.poll(t), None);
+        assert_eq!(m.poll(t + s(60)), None);
+    }
+
+    #[test]
+    fn session_loss_during_grace_then_reconnect_inactive_emits_nothing() {
+        let (mut m, t) = ready();
+        m.on_usage(1, t);
+        m.poll(t);
+        m.on_phone_started();
+        m.on_usage(0, t);
+        m.on_session(false);
+        m.on_session(true);
+        assert_eq!(m.poll(t + s(30)), None);
+    }
+
+    #[test]
+    fn backwards_time_is_harmless() {
+        let (mut m, t) = ready();
+        m.on_usage(1, t + s(5));
+        m.poll(t + s(5));
+        m.on_phone_started();
+        m.on_usage(0, t + s(5));
+        assert_eq!(m.poll(t), None);
+        assert_eq!(m.poll(t + s(15)), Some(Command::Stop));
+    }
+
+    #[test]
+    fn stopped_requested_clears_stale_stop_deadline() {
+        let (mut m, t) = ready();
+        m.on_usage(1, t);
+        m.poll(t);
+        m.on_phone_started();
+        m.on_usage(0, t);
+        assert_eq!(m.poll(t + s(10)), Some(Command::Stop));
+        m.on_phone_stopped(true);
+        m.on_phone_started();
+        assert_eq!(m.poll(t + s(100)), None);
     }
 }
