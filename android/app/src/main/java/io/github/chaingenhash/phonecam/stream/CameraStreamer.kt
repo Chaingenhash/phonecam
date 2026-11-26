@@ -9,8 +9,14 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.MediaCodec
+import io.github.chaingenhash.phonecam.control.CameraInfo
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -30,11 +36,11 @@ import kotlin.random.Random
  */
 class CameraStreamer(
     private val ctx: Context,
-    private val cfg: StreamConfig,
+    private val requested: StreamConfig,
     private val onStatus: (String) -> Unit = {},
     private val onFatal: (String) -> Unit = {},
     private val clockGuess: Boolean = false,
-    private val onCapturing: (ssrc: Int, realtime: Boolean) -> Unit = { _, _ -> },
+    private val onCapturing: (ssrc: Int, realtime: Boolean, info: CameraInfo?) -> Unit = { _, _, _ -> },
 ) {
     private val camThread = HandlerThread("phonecam-camera").apply { start() }
     private val camHandler = Handler(camThread.looper)
@@ -45,6 +51,16 @@ class CameraStreamer(
     private var session: CameraCaptureSession? = null
     @Volatile private var stopped = false
     private val ssrc = Random.nextInt()
+
+    // The config the pipeline really runs: at the capture size when orientation is on (see resolveOrientation).
+    private var cfg: StreamConfig = requested
+    private var cameraInfo: CameraInfo? = null
+    private val orientationBuffer = OrientationBuffer()
+    private var sensorThread: HandlerThread? = null
+    private var sensorManager: SensorManager? = null
+    private var sensorListener: SensorEventListener? = null
+    // Encoder thread only: the clock of the frame timestamps, set on the first frame.
+    private var frameRealtime = false
 
     // Cumulative, for the 2 s `stats` message (read from the service thread).
     private val totalFrames = AtomicLong()
@@ -62,6 +78,14 @@ class CameraStreamer(
 
     fun start() {
         val packetizer = RtpPacketizer(ssrc)
+        try {
+            resolveOrientation()
+        } catch (e: Exception) {
+            Log.w(TAG, "orientation: cannot set up, streaming without it: $e")
+            stopSensor()
+            cfg = requested
+            cameraInfo = if (requested.orientation) CameraInfo(0f, 0, requested.width, requested.height, false) else null
+        }
         val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
         Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
         try {
@@ -73,9 +97,15 @@ class CameraStreamer(
                     val realtime = ClockDomain.pickRealtime(ptsUs, monoUs, rtUs, clockGuess)
                     Log.i(TAG, "clock: first frame pts $ptsUs us, monotonic $monoUs us, realtime $rtUs us " +
                         "-> ${PhoneClock.clockName(realtime)} (sensor says ${PhoneClock.clockName(clockGuess)})")
-                    onCapturing(ssrc, realtime)
+                    frameRealtime = realtime
+                    onCapturing(ssrc, realtime, cameraInfo)
                 }
-                val packets = packetizer.packetize(au, ptsUs * 90 / 1000)
+                val orientation = if (cameraInfo?.orientation == true) {
+                    orientationBuffer.sampleAt(
+                        frameTsToSensorNs(ptsUs, frameRealtime, System.nanoTime(), SystemClock.elapsedRealtimeNanos()),
+                    )
+                } else null
+                val packets = packetizer.packetize(au, ptsUs * 90 / 1000, orientation)
                 udp.send(packets, isKey)
                 countFrame(au.size)
             }, onFatal = ::fail)
@@ -92,6 +122,7 @@ class CameraStreamer(
         if (stopped) return
         stopped = true
         Log.i(TAG, "streamer: stop")
+        stopSensor()
         // Close the camera on its own thread and wait, so the encoder surface is no longer a target.
         val done = java.util.concurrent.CountDownLatch(1)
         camHandler.post {
@@ -104,6 +135,62 @@ class CameraStreamer(
         camThread.quitSafely()
         encoder?.stop(); encoder = null
         sender?.close(); sender = null
+    }
+
+    /**
+     * With [StreamConfig.orientation]: pick the capture size, read the lens geometry and start the
+     * rotation-vector sensor. Falls back to the output size and `orientation = false` if the camera
+     * has no suitable size or the phone has no rotation-vector sensor.
+     */
+    private fun resolveOrientation() {
+        if (!requested.orientation) return
+        val mgr = ctx.getSystemService(CameraManager::class.java)
+        val chars = mgr.getCameraCharacteristics(backCameraId(mgr))
+        val sm = ctx.getSystemService(SensorManager::class.java)
+        val sensor = sm?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(MediaCodec::class.java)?.map { it.width to it.height } ?: emptyList()
+        val want = (requested.captureWidth ?: requested.width) to (requested.captureHeight ?: requested.height)
+        val capture = if (requested.captureWidth != null && requested.captureHeight != null) {
+            pickCaptureSize(sizes, want, requested.height)
+        } else null
+        val so = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        if (capture == null || sensor == null) {
+            Log.i(TAG, "orientation: off (capture size ${capture ?: "none"}, sensor present ${sensor != null}); streaming ${requested.width}x${requested.height}")
+            cameraInfo = CameraInfo(0f, so, requested.width, requested.height, false)
+            return
+        }
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val phys = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        if (focal == null || phys == null || active == null) throw IllegalStateException("lens geometry missing")
+        val hfov = hfovDeg(focal, phys.width, active.width(), active.height(), capture.first, capture.second)
+        Log.i(TAG, "orientation: on, capture ${capture.first}x${capture.second}, hfov %.1f deg, sensor_orientation $so, sensor present true".format(hfov))
+        cfg = requested.copy(width = capture.first, height = capture.second)
+        cameraInfo = CameraInfo(hfov, so, capture.first, capture.second, true)
+
+        val thread = HandlerThread("phonecam-sensor").apply { start() }
+        sensorThread = thread
+        val q = FloatArray(4)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) {
+                SensorManager.getQuaternionFromVector(q, e.values) // w, x, y, z
+                orientationBuffer.add(e.timestamp, q[0], q[1], q[2], q[3])
+            }
+            override fun onAccuracyChanged(s: Sensor, accuracy: Int) {}
+        }
+        sensorListener = listener
+        sensorManager = sm
+        if (!sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_FASTEST, Handler(thread.looper))) {
+            throw IllegalStateException("registerListener refused")
+        }
+    }
+
+    private fun stopSensor() {
+        sensorListener?.let { sensorManager?.unregisterListener(it) }
+        sensorListener = null
+        sensorThread?.quitSafely()
+        sensorThread = null
     }
 
     private fun countFrame(size: Int) {

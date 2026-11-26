@@ -203,14 +203,15 @@ class ReadyService : Service() {
         cameraState = null
         server.refreshCamera()
         Log.i(TAG, "ready: start ${req.width}x${req.height}@${req.fps} ${req.bitrate} bps ${req.tuning} -> ${req.peerIp}:${req.udpPort}")
-        val cfg = StreamConfig(req.peerIp, req.udpPort, req.width, req.height, req.fps, req.bitrate, req.tuning)
+        val cfg = StreamConfig(req.peerIp, req.udpPort, req.width, req.height, req.fps, req.bitrate, req.tuning,
+            req.orientation, req.captureWidth, req.captureHeight)
         acquireWakeLock()
         try {
             streamer = CameraStreamer(
                 this, cfg,
                 onFatal = { msg -> onCtl { cameraFailed(gen, msg) } },
                 clockGuess = sensorRealtime,
-                onCapturing = { ssrc, realtime -> onCtl { cameraCapturing(gen, ssrc, realtime) } },
+                onCapturing = { ssrc, realtime, info -> onCtl { cameraCapturing(gen, ssrc, realtime, info) } },
             ).also { it.start() }
         } catch (e: Exception) {
             Log.e(TAG, "ready: cannot start the camera", e)
@@ -221,14 +222,14 @@ class ReadyService : Service() {
     }
 
     /** The first frame of generation [gen] is encoded; its timestamps are on [realtime] or monotonic. */
-    private fun cameraCapturing(gen: Long, ssrc: Int, realtime: Boolean) {
+    private fun cameraCapturing(gen: Long, ssrc: Int, realtime: Boolean, info: io.github.chaingenhash.phonecam.control.CameraInfo?) {
         val st = tracker.started(gen, ssrc, PhoneClock.clockName(realtime)) ?: return
         // Before `started` goes out: every pong from now on is on the stream's clock.
         if (clock.realtime != realtime) Log.i(TAG, "ready: pong clock now ${PhoneClock.clockName(realtime)} (was ${clock.name})")
         clock.realtime = realtime
         cameraState = st
         server.controller()?.takeIf { it.ip == st.start?.peerIp }
-            ?.call { s -> s.onCameraStarted(ssrc, st.clock).also { s.camera = st } }
+            ?.call { s -> s.onCameraStarted(ssrc, st.clock, info).also { s.camera = st.copy(info = info) } }
         server.refreshCamera()
         prevCounters = streamer?.counters() ?: StreamCounters(0, 0, 0)
         prevStatsAt = SystemClock.elapsedRealtime()
