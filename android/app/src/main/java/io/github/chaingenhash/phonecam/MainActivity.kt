@@ -277,7 +277,8 @@ class MainActivity : Activity() {
         val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
         val intent = when (item) {
             SetupItem.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkg)
-            SetupItem.BATTERY -> details
+            // The system prompt sets "Unrestricted" in one tap; its settings list is the fallback.
+            SetupItem.BATTERY -> Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg)
             SetupItem.MIUI_AUTOSTART, SetupItem.MIUI_BACKGROUND_POPUPS, SetupItem.MIUI_LOCK_SCREEN ->
                 Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", packageName)
         }

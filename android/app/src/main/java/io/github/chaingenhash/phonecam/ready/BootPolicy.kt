@@ -24,6 +24,13 @@ object BootPolicy {
      * Whether the trampoline activity actually ran for a request made at [requestedAtMs]: it
      * records itself in [last]. Android may drop a background activity start without an error.
      */
+    /**
+     * Whether a service started from the background at boot can run at all. From Android 14
+     * (SDK 34) a camera-type foreground service needs the app on screen, so a direct start just
+     * dies; the user has to open the app.
+     */
+    fun directStartWorks(sdk: Int): Boolean = sdk < 34
+
     fun trampolineRan(last: LastBoot?, requestedAtMs: Long): Boolean =
         last != null && last.mode == BootStart.TRAMPOLINE && last.atMs >= requestedAtMs
 }

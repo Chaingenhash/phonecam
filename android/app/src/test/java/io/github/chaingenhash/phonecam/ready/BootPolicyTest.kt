@@ -25,4 +25,11 @@ class BootPolicyTest {
         assertEquals(false, BootPolicy.trampolineRan(LastBoot(2_000, BootStart.DIRECT), requestedAtMs = 1_000))
         assertEquals(true, BootPolicy.trampolineRan(LastBoot(1_200, BootStart.TRAMPOLINE), requestedAtMs = 1_000))
     }
+
+    @Test
+    fun directStartCanUseTheCameraOnlyUpToAndroid13() {
+        assertEquals(true, BootPolicy.directStartWorks(sdk = 33))
+        assertEquals(false, BootPolicy.directStartWorks(sdk = 34))
+        assertEquals(false, BootPolicy.directStartWorks(sdk = 37))
+    }
 }

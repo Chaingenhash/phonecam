@@ -2,7 +2,12 @@ package io.github.chaingenhash.phonecam
 
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -53,7 +58,32 @@ class BootReceiver : BroadcastReceiver() {
 
     private fun direct(ctx: Context, prefs: Prefs) {
         prefs.lastBoot = LastBoot(System.currentTimeMillis(), BootStart.DIRECT)
-        startDirect(ctx)
+        if (BootPolicy.directStartWorks(Build.VERSION.SDK_INT)) {
+            startDirect(ctx)
+        } else {
+            Log.w(TAG, "boot: Android ${Build.VERSION.SDK_INT} cannot start the camera service from the background; asking the user")
+            notifyOpenApp(ctx)
+        }
+    }
+
+    /** A plain notification that opens the app (opening it starts ready mode). */
+    private fun notifyOpenApp(ctx: Context) {
+        try {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Start after reboot", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(
+                ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+            )
+            nm.notify(NOTIF_ID, Notification.Builder(ctx, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentTitle("phonecam is not running")
+                .setContentText("Tap to start the camera. Allow Display over other apps to start by itself.")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build())
+        } catch (e: Exception) {
+            Log.e(TAG, "boot: cannot post the start notification", e)
+        }
     }
 
     private fun startDirect(ctx: Context) = try {
@@ -66,5 +96,7 @@ class BootReceiver : BroadcastReceiver() {
         const val TAG = "phonecam"
         /** Within goAsync's ~10 s budget; the trampoline opens in well under a second. */
         const val TRAMPOLINE_WAIT_MS = 5000L
+        const val CHANNEL = "boot"
+        const val NOTIF_ID = 2
     }
 }

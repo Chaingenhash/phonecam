@@ -35,3 +35,18 @@ consumer = `v4l2-ctl` streaming from `/dev/video10` (no touch on the phone).
 |---|---|
 | Overlay off, reboot, consumer watching, user opens the app | daemon retries every 10 s → streaming again, hint gone (p50 102 ms) |
 | Overlay on, reboot (trampoline + 5 s fallback check) | `boot: TRAMPOLINE` → streaming, no false fallback (p50 108 ms) |
+
+## Second phone: Nothing A059, Android 17 (SDK 37), screen lock with PIN
+
+| Check | Result |
+|---|---|
+| Main screen | content was hidden under the app bar (Android 15+ edge-to-edge) → fixed with window insets |
+| Battery row "Open" | now the system "always run in background" prompt → Allow → ✓ |
+| Baseline (app opened by hand) | 30 fps, edge=2 nr=3 sharpness=4 applied (Qualcomm HAL) |
+| Overlay on, reboot, unlock | boot event ~1–2 min after unlock; trampoline ran (`last_boot_mode=TRAMPOLINE`); Meet in Firefox got video untouched |
+| Overlay off, reboot (before the fix) | service start allowed, camera FGS type refused (`allowWiu:-1`), process killed as empty after 17 s; PC "searching" |
+| Overlay off, reboot (after the fix) | `boot: DIRECT` → Android ≥ 14 → "phonecam is not running" notification; tap → app opens → streaming |
+
+- Phones with a PIN start the app only after the first unlock (documented).
+- Latency on this phone was higher right after boot (p50 156 / p95 289 ms, 12
+  AUs dropped by the send queue); not investigated.
