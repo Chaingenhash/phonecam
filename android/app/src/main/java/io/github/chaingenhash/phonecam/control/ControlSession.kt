@@ -160,6 +160,9 @@ class ControlSession(
     var authenticated: Boolean = false
         private set
 
+    /** In the pairing flow (after `pair_start`): exempt from connection eviction. */
+    val isPairing: Boolean get() = pair != PairState.Idle
+
     fun hello(): JSONObject = JSONObject()
         .put("t", "hello")
         .put("v", 1)

@@ -205,3 +205,73 @@ class ReadyTextTest {
         assertEquals("Streaming to desk", ReadyText.notification(pcName = "desk", streaming = true))
     }
 }
+
+class ControllerRuleTest {
+    private val toA = StartCamera(1280, 720, 30, 4_000_000, 5004, "10.0.0.2")
+    private val state = io.github.chaingenhash.phonecam.control.CameraState(toA, 7, "realtime")
+
+    @Test
+    fun cameraKeepsOnlyForAControllerAtTheSameIp() {
+        assertTrue(ControllerRule.cameraKeeps(streamingTo = "10.0.0.2", controllerIp = "10.0.0.2"))
+        assertFalse(ControllerRule.cameraKeeps(streamingTo = "10.0.0.2", controllerIp = "10.0.0.3"))
+        assertTrue(ControllerRule.cameraKeeps(streamingTo = null, controllerIp = "10.0.0.3")) // nothing to stop
+    }
+
+    @Test
+    fun sessionsAreToldAboutTheCameraOnlyIfItStreamsToThem() {
+        assertEquals(state, ControllerRule.cameraFor(state, "10.0.0.2"))
+        assertNull(ControllerRule.cameraFor(state, "10.0.0.3")) // B must not hear `started` for A's stream
+        assertNull(ControllerRule.cameraFor(null, "10.0.0.2"))
+        assertNull(ControllerRule.cameraFor(state.copy(start = null), "10.0.0.2")) // destination unknown
+    }
+
+    @Test
+    fun orphanTimerIsClearedOnlyByAMatchingController() {
+        // The service's rule: re-auth from the streamed-to IP cancels the grace; another IP stops the camera.
+        val t = OrphanTimer()
+        t.controllerLost(0L)
+        if (ControllerRule.cameraKeeps("10.0.0.2", "10.0.0.3")) t.controllerAuthed()
+        assertTrue(t.expired(10_000L))
+        if (ControllerRule.cameraKeeps("10.0.0.2", "10.0.0.2")) t.controllerAuthed()
+        assertFalse(t.expired(10_000L))
+    }
+}
+
+class ConnectionPolicyTest {
+    private fun c(key: Int, ip: String, at: Long, authed: Boolean = false, pairing: Boolean = false) =
+        ConnInfo(key, ip, at, authed, pairing)
+
+    @Test
+    fun acceptsUnderTheLimits() {
+        assertEquals(Admission.Accept, ConnectionPolicy.admit("10.0.0.9", listOf(c(1, "10.0.0.2", 0, authed = true))))
+    }
+
+    @Test
+    fun fifthUnauthenticatedFromOneIpIsRefused() {
+        val four = (1..4).map { c(it, "10.0.0.66", it.toLong()) }
+        assertEquals(Admission.Refuse, ConnectionPolicy.admit("10.0.0.66", four))
+        assertEquals(Admission.Accept, ConnectionPolicy.admit("10.0.0.2", four)) // the PC still gets in
+    }
+
+    @Test
+    fun authenticatedConnectionsDoNotCountTowardsThePerIpCap() {
+        val conns = (1..3).map { c(it, "10.0.0.2", it.toLong()) } + c(4, "10.0.0.2", 0, authed = true)
+        assertEquals(Admission.Accept, ConnectionPolicy.admit("10.0.0.2", conns))
+    }
+
+    @Test
+    fun atTheGlobalCapTheOldestPlainUnauthenticatedIsEvicted() {
+        val conns = listOf(
+            c(1, "10.0.0.2", 0, authed = true),
+            c(2, "10.0.0.3", 1, pairing = true),
+        ) + (3..ConnectionPolicy.MAX_TOTAL).map { c(it, "10.0.${it}.1", 100L + it) }
+        assertEquals(ConnectionPolicy.MAX_TOTAL, conns.size)
+        assertEquals(Admission.Evict(3), ConnectionPolicy.admit("10.0.0.2", conns))
+    }
+
+    @Test
+    fun atTheGlobalCapWithNothingEvictableTheNewOneIsRefused() {
+        val conns = (1..ConnectionPolicy.MAX_TOTAL).map { c(it, "10.0.$it.1", it.toLong(), authed = it == 1, pairing = it != 1) }
+        assertEquals(Admission.Refuse, ConnectionPolicy.admit("10.0.0.2", conns))
+    }
+}

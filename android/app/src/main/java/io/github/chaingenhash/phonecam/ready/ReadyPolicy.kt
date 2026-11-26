@@ -135,3 +135,52 @@ object ReadyText {
         else -> "Ready"
     }
 }
+
+/**
+ * Video goes only to the current authenticated controller's IP (or, for at
+ * most the orphan grace, to the IP of the controller that was lost).
+ */
+object ControllerRule {
+    /** May a camera streaming to [streamingTo] keep running under a controller at [controllerIp]? */
+    fun cameraKeeps(streamingTo: String?, controllerIp: String): Boolean =
+        streamingTo == null || streamingTo == controllerIp
+
+    /** What a session at [peerIp] is told about the camera: only a stream that goes to it. */
+    fun cameraFor(state: CameraState?, peerIp: String): CameraState? =
+        state?.takeIf { it.start?.peerIp == peerIp }
+}
+
+/** A connection as the admission policy sees it. */
+data class ConnInfo<K>(
+    val key: K,
+    val ip: String,
+    val openedAtMs: Long,
+    val authenticated: Boolean,
+    val pairing: Boolean,
+)
+
+sealed interface Admission {
+    data object Accept : Admission
+    data object Refuse : Admission
+    /** Accept after closing the connection with this key. */
+    data class Evict<K>(val key: K) : Admission
+}
+
+/**
+ * Admission of a new (unauthenticated) TCP connection, so a LAN client cannot
+ * lock the PC out: at most [MAX_UNAUTH_PER_IP] unauthenticated connections per
+ * source IP; at [MAX_TOTAL] the oldest unauthenticated connection that is not
+ * pairing is evicted (refused if there is none). [conns] are the open ones.
+ */
+object ConnectionPolicy {
+    const val MAX_TOTAL = 16
+    const val MAX_UNAUTH_PER_IP = 4
+
+    fun <K> admit(ip: String, conns: List<ConnInfo<K>>): Admission {
+        if (conns.count { it.ip == ip && !it.authenticated } >= MAX_UNAUTH_PER_IP) return Admission.Refuse
+        if (conns.size < MAX_TOTAL) return Admission.Accept
+        val victim = conns.filter { !it.authenticated && !it.pairing }.minByOrNull { it.openedAtMs }
+            ?: return Admission.Refuse
+        return Admission.Evict(victim.key)
+    }
+}

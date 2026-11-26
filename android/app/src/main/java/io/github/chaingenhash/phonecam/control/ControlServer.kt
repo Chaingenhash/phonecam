@@ -2,6 +2,9 @@ package io.github.chaingenhash.phonecam.control
 
 import android.os.SystemClock
 import android.util.Log
+import io.github.chaingenhash.phonecam.ready.Admission
+import io.github.chaingenhash.phonecam.ready.ConnInfo
+import io.github.chaingenhash.phonecam.ready.ConnectionPolicy
 import io.github.chaingenhash.phonecam.ready.KeepAlive
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -21,13 +24,17 @@ import java.net.Socket
  * - Read timeout per connection from [ControlSession.closeDeadlineMs]
  *   (5 s unauthenticated, the pairing window after `pair_pub`); once
  *   authenticated, 5 s without inbound traffic closes it ([KeepAlive]).
- * - [SessionAction.Reply]/[SessionAction.Close] are performed here;
- *   [SessionAction.SavePairing] first closes every other connection (their
- *   sessions hold the old secret, and pairing drops the controller); every
+ * - [SessionAction.Reply]/[SessionAction.Close] are performed here; every
  *   other action goes to [onAction] (called with the connection's lock held:
- *   do not block, post to your own thread).
+ *   do not block, post to your own thread). [SessionAction.SavePairing] goes to
+ *   [onAction] first (which must persist it synchronously, so connections
+ *   accepted from then on get the new pairing), then every other connection is
+ *   closed (old secret; pairing drops the controller), then [onPairingSaved].
  * - [onControllerLost] fires when the controller's connection ends (not when
- *   it is replaced by a new controller); [onControllerAuthed] on every new controller.
+ *   it is replaced by a new controller); [onControllerAuthed] (with its IP) on
+ *   every new controller.
+ * - Admission ([ConnectionPolicy]): at most 4 unauthenticated connections per
+ *   source IP; at 16 the oldest unauthenticated, non-pairing one is evicted.
  * - Every connection ends with [ControlSession.onClosed]; a Throwable from one
  *   client never reaches the app.
  */
@@ -35,17 +42,27 @@ class ControlServer(
     private val port: Int = PORT,
     private val sessionFactory: (peerIp: String, nowMs: Long) -> ControlSession,
     private val onAction: (Peer, SessionAction) -> Unit,
-    /** Current camera state for sessions (read under each connection's lock). */
-    private val cameraProvider: () -> CameraState? = { null },
-    private val onControllerAuthed: () -> Unit = {},
+    /** Camera state to tell a session at this IP (read under its connection's lock). */
+    private val cameraProvider: (peerIp: String) -> CameraState? = { null },
+    private val onControllerAuthed: (peerIp: String) -> Unit = {},
     private val onControllerLost: () -> Unit = {},
+    private val onPairingSaved: () -> Unit = {},
     private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
     /** One connection. All session access and writes happen under [lock]. */
-    inner class Peer internal constructor(private val socket: Socket, val session: ControlSession) {
-        val ip: String = socket.inetAddress?.hostAddress ?: "?"
+    inner class Peer internal constructor(
+        private val socket: Socket,
+        val ip: String,
+        val session: ControlSession,
+        internal val openedAtMs: Long,
+    ) {
         internal val lock = Any()
-        @Volatile internal var closed = false
+        /** Set as soon as the connection is being closed, by any thread. */
+        @Volatile var closed = false
+            internal set
+        // Mirrors of the session's state for the accept thread's admission policy.
+        @Volatile internal var authenticated = false
+        @Volatile internal var pairing = false
 
         /**
          * Run [block] on this connection's session and perform the returned
@@ -71,7 +88,10 @@ class ControlServer(
                 val actions = session.onMessage(msg, nowMs())
                 // Become the controller (closing the old one) before auth_ok goes out.
                 if (!wasAuthed && session.authenticated) promote(this)
+                authenticated = session.authenticated
+                pairing = session.isPairing
                 perform(actions)
+                pairing = session.isPairing
             }
         }
 
@@ -82,10 +102,11 @@ class ControlServer(
                     is SessionAction.Reply -> if (!send(a.msg)) { closeSocket(); return }
                     SessionAction.Close -> { closeSocket(); return }
                     is SessionAction.SavePairing -> {
+                        onAction(this, a) // persisted before anything else can connect with the old pairing
                         closeAllExcept(this)
-                        onAction(this, a)
+                        onPairingSaved()
                     }
-                    else -> onAction(this, a)
+                    else -> if (!closed) onAction(this, a)
                 }
             }
         }
@@ -97,6 +118,8 @@ class ControlServer(
             Log.i(TAG, "control[$ip]: write failed: $e")
             false
         }
+
+        internal fun socketForServe(): Socket = socket
 
         /** Thread-safe; unblocks this connection's reader, whose thread then cleans up. */
         fun closeSocket() {
@@ -111,7 +134,6 @@ class ControlServer(
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private val connections = java.util.concurrent.atomic.AtomicInteger()
 
     fun start() {
         if (running) return
@@ -133,7 +155,7 @@ class ControlServer(
     /** Re-read [cameraProvider] into every session (after the camera changed). */
     fun refreshCamera() {
         for (p in synchronized(lock) { peers.toList() }) {
-            synchronized(p.lock) { if (!p.closed) p.session.camera = cameraProvider() }
+            synchronized(p.lock) { if (!p.closed) p.session.camera = cameraProvider(p.ip) }
         }
     }
 
@@ -151,7 +173,7 @@ class ControlServer(
             Log.i(TAG, "control[${p.ip}]: new controller replaces ${old.ip}")
             old.closeSocket()
         }
-        onControllerAuthed()
+        onControllerAuthed(p.ip)
     }
 
     private fun acceptLoop() {
@@ -172,15 +194,8 @@ class ControlServer(
             try {
                 while (running) {
                     val s = ss.accept()
-                    if (connections.incrementAndGet() > MAX_CONNECTIONS) {
-                        connections.decrementAndGet()
-                        Log.w(TAG, "control: ${s.inetAddress?.hostAddress} refused, $MAX_CONNECTIONS connections open")
-                        try { s.close() } catch (_: IOException) {}
-                        continue
-                    }
-                    Thread({
-                        try { serve(s) } finally { connections.decrementAndGet() }
-                    }, "phonecam-ctl-conn").apply { isDaemon = true; start() }
+                    val p = admit(s) ?: continue
+                    Thread({ serve(p) }, "phonecam-ctl-conn").apply { isDaemon = true; start() }
                 }
             } catch (e: IOException) {
                 if (running) Log.w(TAG, "control: accept failed: $e")
@@ -192,15 +207,44 @@ class ControlServer(
         }
     }
 
-    private fun serve(socket: Socket) {
-        var peer: Peer? = null
+    /** Registers a Peer for [s] if [ConnectionPolicy] admits it (evicting another if it says so). */
+    private fun admit(s: Socket): Peer? {
+        try {
+            val ip = s.inetAddress?.hostAddress ?: throw IOException("no peer address")
+            val now = nowMs()
+            val p = Peer(s, ip, sessionFactory(ip, now), now)
+            val decision = synchronized(lock) {
+                val open = peers.filter { !it.closed }
+                val d = ConnectionPolicy.admit(ip, open.map { ConnInfo(it, it.ip, it.openedAtMs, it.authenticated, it.pairing) })
+                if (d != Admission.Refuse) peers += p
+                d
+            }
+            when (decision) {
+                Admission.Accept -> Unit
+                Admission.Refuse -> {
+                    Log.w(TAG, "control[$ip]: refused (connection limits)")
+                    s.close()
+                    return null
+                }
+                is Admission.Evict<*> -> {
+                    val victim = decision.key as Peer
+                    Log.w(TAG, "control[${victim.ip}]: evicted for $ip (connection limit)")
+                    victim.closeSocket()
+                }
+            }
+            return p
+        } catch (t: Throwable) {
+            Log.w(TAG, "control: admission failed: $t")
+            try { s.close() } catch (_: IOException) {}
+            return null
+        }
+    }
+
+    private fun serve(p: Peer) {
+        val socket = p.socketForServe()
         try {
             socket.tcpNoDelay = true
-            val ip = socket.inetAddress?.hostAddress ?: throw IOException("no peer address")
-            val p = Peer(socket, sessionFactory(ip, nowMs()))
-            peer = p
-            synchronized(lock) { peers += p }
-            Log.i(TAG, "control[$ip]: connected")
+            Log.i(TAG, "control[${p.ip}]: connected")
             // The deadline is enforced on every socket read, not once per frame, so a
             // client trickling a frame byte by byte cannot outlive its 5 s.
             val input = BufferedInputStream(DeadlineInputStream(socket) {
@@ -208,19 +252,19 @@ class ControlServer(
             })
             synchronized(p.lock) {
                 // After registering, so a concurrent refreshCamera() cannot be missed.
-                p.session.camera = cameraProvider()
+                p.session.camera = cameraProvider(p.ip)
                 if (!p.send(p.session.hello())) return
             }
             while (running && !p.closed) {
                 p.handle(Proto.read(input)) // deadline, silence, EOF, framing/JSON error: IOException
             }
         } catch (e: IOException) {
-            Log.i(TAG, "control[${peer?.ip}]: closed: $e")
+            Log.i(TAG, "control[${p.ip}]: closed: $e")
         } catch (t: Throwable) {
-            Log.e(TAG, "control[${peer?.ip}]: ${t.javaClass.simpleName}", t)
+            Log.e(TAG, "control[${p.ip}]: ${t.javaClass.simpleName}", t)
         } finally {
             try { socket.close() } catch (_: IOException) {}
-            peer?.let(::cleanUp)
+            cleanUp(p)
         }
     }
 
@@ -266,7 +310,5 @@ class ControlServer(
         const val PORT = 5005
         private const val TAG = "phonecam"
         private const val BIND_RETRY_MS = 2_000L
-        /** Controller + a pairing connection + reconnect overlap, with room to spare; more is a flood. */
-        private const val MAX_CONNECTIONS = 16
     }
 }

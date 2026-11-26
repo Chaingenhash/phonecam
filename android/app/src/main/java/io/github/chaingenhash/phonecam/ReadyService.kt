@@ -27,6 +27,7 @@ import io.github.chaingenhash.phonecam.control.PairingWindow
 import io.github.chaingenhash.phonecam.control.SessionAction
 import io.github.chaingenhash.phonecam.control.StoredPairing
 import io.github.chaingenhash.phonecam.ready.CameraTracker
+import io.github.chaingenhash.phonecam.ready.ControllerRule
 import io.github.chaingenhash.phonecam.ready.OrphanTimer
 import io.github.chaingenhash.phonecam.ready.ReadyText
 import io.github.chaingenhash.phonecam.ready.StatsMath
@@ -67,6 +68,8 @@ class ReadyService : Service() {
 
     /** What new sessions are told about the camera (written on ctl, read by connection threads). */
     @Volatile private var cameraState: CameraState? = null
+    /** Set first thing in onDestroy: no camera may start after it. */
+    @Volatile private var destroyed = false
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -88,9 +91,16 @@ class ReadyService : Service() {
         server = ControlServer(
             sessionFactory = ::newSession,
             onAction = ::onAction,
-            cameraProvider = { cameraState },
-            onControllerAuthed = { onCtl { orphan.controllerAuthed(); updateStatus() } },
+            cameraProvider = { ip -> ControllerRule.cameraFor(cameraState, ip) },
+            onControllerAuthed = { ip -> onCtl { controllerAuthed(ip) } },
             onControllerLost = { onCtl(::controllerLost) },
+            onPairingSaved = {
+                // The old controller (closed by the server) is no longer trusted: no orphan grace.
+                onCtl {
+                    if (tracker.active) Log.i(TAG, "ready: new pairing, stopping the camera")
+                    stopCameraAndForget()
+                }
+            },
         )
         advertiser = Advertiser(this, ControlServer.PORT, prefs.phoneId, Build.MODEL)
     }
@@ -118,6 +128,7 @@ class ReadyService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         running = false
         advertiser.stop()
         server.shutdown()
@@ -148,13 +159,10 @@ class ReadyService : Service() {
     /** From connection threads, with that connection's lock held: never block here. */
     private fun onAction(peer: ControlServer.Peer, a: SessionAction) {
         when (a) {
-            is SessionAction.StartCamera -> onCtl { startCamera(a) }
+            is SessionAction.StartCamera -> onCtl { startCamera(peer, a) }
             SessionAction.StopCamera -> onCtl {
-                stopCamera()
-                cameraState = null
-                server.refreshCamera()
+                stopCameraAndForget()
                 peer.call { it.onCameraStopped("requested") } // always, even if nothing was running
-                updateStatus()
             }
             is SessionAction.ShowCode -> {
                 code = a.code to a.pcName
@@ -162,16 +170,10 @@ class ReadyService : Service() {
             }
             SessionAction.HideCode -> hideCode()
             is SessionAction.SavePairing -> {
-                prefs.pairing = StoredPairing(a.pcId, a.pcName, a.secret) // before the next session is created
+                // Synchronously: the server closes the other connections right after, and
+                // any connection accepted from now on must get the new pairing.
+                prefs.pairing = StoredPairing(a.pcId, a.pcName, a.secret)
                 Log.i(TAG, "ready: paired with ${a.pcName} (${a.pcId})")
-                // The old controller (closed by the server) is no longer trusted: no orphan grace.
-                onCtl {
-                    if (tracker.active) Log.i(TAG, "ready: new pairing, stopping the camera")
-                    stopCamera()
-                    cameraState = null
-                    server.refreshCamera()
-                    updateStatus()
-                }
             }
             is SessionAction.Reply, SessionAction.Close -> Unit // performed by the server
         }
@@ -179,7 +181,13 @@ class ReadyService : Service() {
 
     // --- ctl thread --------------------------------------------------------
 
-    private fun startCamera(req: SessionAction.StartCamera) {
+    private fun startCamera(peer: ControlServer.Peer, req: SessionAction.StartCamera) {
+        // Posted from a connection thread: by now that peer may have been replaced,
+        // closed (Forget, new pairing) or the service destroyed. Video only for the current controller.
+        if (destroyed || peer.closed || server.controller() !== peer) {
+            Log.i(TAG, "ready: start from ${peer.ip} dropped (no longer the controller)")
+            return
+        }
         val gen = tracker.request(req) ?: run {
             Log.i(TAG, "ready: identical start while the camera is opening or streaming: no-op")
             return
@@ -206,7 +214,8 @@ class ReadyService : Service() {
     private fun cameraCapturing(gen: Long, ssrc: Int) {
         val st = tracker.started(gen, ssrc, clock.name) ?: return
         cameraState = st
-        server.controller()?.call { s -> s.onCameraStarted(ssrc, clock.name).also { s.camera = st } }
+        server.controller()?.takeIf { it.ip == st.start?.peerIp }
+            ?.call { s -> s.onCameraStarted(ssrc, clock.name).also { s.camera = st } }
         server.refreshCamera()
         prevCounters = streamer?.counters() ?: StreamCounters(0, 0, 0)
         prevStatsAt = SystemClock.elapsedRealtime()
@@ -234,18 +243,29 @@ class ReadyService : Service() {
         updateStatus()
     }
 
+    /**
+     * A PC authenticated. A camera streaming to another IP stops now: video goes
+     * only to the current controller (it sends `start` if it wants video).
+     */
+    private fun controllerAuthed(ip: String) {
+        if (!ControllerRule.cameraKeeps(tracker.request?.peerIp, ip)) {
+            Log.i(TAG, "ready: new controller $ip is not the stream's destination ${tracker.request?.peerIp}; stopping the camera")
+            stopCameraAndForget()
+        }
+        orphan.controllerAuthed()
+        updateStatus()
+    }
+
     private val orphanCheck: Runnable = guarded {
         val now = SystemClock.elapsedRealtime()
-        if (server.controller() != null) {
-            orphan.controllerAuthed()
+        val c = server.controller()
+        if (c != null) {
+            controllerAuthed(c.ip)
         } else if (orphan.expired(now)) {
             orphan.controllerAuthed() // handled: clear the pending loss
             if (tracker.active) {
                 Log.i(TAG, "ready: no controller for ${orphan.graceMs / 1000} s, stopping the camera")
-                stopCamera()
-                cameraState = null
-                server.refreshCamera()
-                updateStatus()
+                stopCameraAndForget()
             }
         } else {
             orphan.dueInMs(now)?.let { reschedule(it) }
@@ -284,8 +304,14 @@ class ReadyService : Service() {
         Log.i(TAG, "ready: forgetting the paired PC")
         prefs.pairing = null
         server.closeAll() // no session may keep the old secret
+        stopCameraAndForget()
+    }
+
+    /** Stop the camera and tell every session it is gone. */
+    private fun stopCameraAndForget() {
         stopCamera()
         cameraState = null
+        server.refreshCamera()
         updateStatus()
     }
 
