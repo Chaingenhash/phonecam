@@ -86,9 +86,9 @@ class CameraStreamer(
             cfg = requested
             cameraInfo = if (requested.orientation) CameraInfo(0f, 0, requested.width, requested.height, false) else null
         }
-        val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
-        Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
         try {
+            val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
+            Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
             val enc = H264Encoder(cfg, onAccessUnit = { au, ptsUs, isKey ->
                 if (!firstFrameSeen) {
                     firstFrameSeen = true

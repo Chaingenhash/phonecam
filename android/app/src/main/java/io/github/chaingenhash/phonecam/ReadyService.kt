@@ -227,9 +227,11 @@ class ReadyService : Service() {
         // Before `started` goes out: every pong from now on is on the stream's clock.
         if (clock.realtime != realtime) Log.i(TAG, "ready: pong clock now ${PhoneClock.clockName(realtime)} (was ${clock.name})")
         clock.realtime = realtime
-        cameraState = st
+        // With the info: refreshCamera() re-reads cameraState for every session, and re-announces it.
+        val withInfo = st.copy(info = info)
+        cameraState = withInfo
         server.controller()?.takeIf { it.ip == st.start?.peerIp }
-            ?.call { s -> s.onCameraStarted(ssrc, st.clock, info).also { s.camera = st.copy(info = info) } }
+            ?.call { s -> s.onCameraStarted(ssrc, st.clock, info) }
         server.refreshCamera()
         prevCounters = streamer?.counters() ?: StreamCounters(0, 0, 0)
         prevStatsAt = SystemClock.elapsedRealtime()

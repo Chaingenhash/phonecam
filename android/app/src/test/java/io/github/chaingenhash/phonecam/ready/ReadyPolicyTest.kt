@@ -218,6 +218,12 @@ class ControllerRuleTest {
     }
 
     @Test
+    fun aReAnnouncedCameraKeepsItsInfo() {
+        val info = io.github.chaingenhash.phonecam.control.CameraInfo(65.2f, 90, 1440, 1080, true)
+        assertEquals(info, ControllerRule.cameraFor(state.copy(info = info), "10.0.0.2")?.info)
+    }
+
+    @Test
     fun sessionsAreToldAboutTheCameraOnlyIfItStreamsToThem() {
         assertEquals(state, ControllerRule.cameraFor(state, "10.0.0.2"))
         assertNull(ControllerRule.cameraFor(state, "10.0.0.3")) // B must not hear `started` for A's stream
