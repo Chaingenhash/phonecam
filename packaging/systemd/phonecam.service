@@ -1,11 +1,15 @@
 [Unit]
 Description=phonecam: phone camera as a webcam (receiver daemon)
+# A persistent failure (e.g. /dev/video10 missing) retries every 5 s and
+# gives up after 5 failures in 60 s instead of hitting the rate limit at once.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=%h/.cargo/bin/phonecam daemon
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 
 [Install]
 WantedBy=default.target
