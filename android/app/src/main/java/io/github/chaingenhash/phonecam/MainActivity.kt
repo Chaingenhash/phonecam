@@ -32,6 +32,13 @@ import android.provider.Settings
 import android.os.PowerManager
 import android.net.Uri
 import android.view.WindowInsets
+import io.github.chaingenhash.phonecam.stream.backCameraId
+import io.github.chaingenhash.phonecam.ready.horizonLockAvailable
+import android.media.MediaCodec
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.SensorManager
+import android.hardware.Sensor
 
 /**
  * Status line, paired PC, **Pair new PC** (2-min pairing mode: once a PC runs
@@ -97,7 +104,8 @@ class MainActivity : Activity() {
         lastBootView = TextView(this).apply { setPadding(0, pad / 2, 0, 0) }
         versionView = TextView(this).apply {
             setPadding(0, pad, 0, 0)
-            text = "phonecam ${BuildConfig.VERSION_NAME}"
+            text = "phonecam ${BuildConfig.VERSION_NAME}" +
+                if (checkHorizonLock()) "" else "\nHorizon lock not available on this phone"
         }
         setContentView(ScrollView(this).apply {
             // Android 15+ draws edge-to-edge for targetSdk 35: content starts under the status
@@ -244,6 +252,20 @@ class MainActivity : Activity() {
         return if (theme.resolveAttribute(android.R.attr.actionBarSize, tv, true)) {
             TypedValue.complexToDimensionPixelSize(tv.data, resources.displayMetrics)
         } else 0
+    }
+
+    /** Rotation sensor and a 4:3 encoder size on the back camera; false on any error. */
+    private fun checkHorizonLock(): Boolean = try {
+        val sensor = getSystemService(SensorManager::class.java)
+            ?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) != null
+        val mgr = getSystemService(CameraManager::class.java)
+        val map = mgr.getCameraCharacteristics(backCameraId(mgr))
+            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(MediaCodec::class.java)?.map { it.width to it.height } ?: emptyList()
+        horizonLockAvailable(sensor, sizes)
+    } catch (e: Exception) {
+        Log.w(TAG, "horizon lock check failed: $e")
+        false
     }
 
     /** Start-at-boot checklist; rows rebuilt only when they change. */
