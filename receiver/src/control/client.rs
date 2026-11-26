@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::crypto::{auth_mac_pc, auth_mac_phone, verify, Key32};
-use super::proto::{read_msg, write_msg, Msg};
+use super::proto::{read_msg, write_msg, CameraInfo, Msg};
 use crate::latency::mono_us;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,6 +35,7 @@ pub enum SessionEvent {
     Started {
         ssrc: u32,
         clock: String,
+        camera: Option<CameraInfo>,
     },
     Stopped {
         reason: String,
@@ -298,7 +299,15 @@ fn read_loop(reader: &mut impl io::Read, events: &mpsc::Sender<SessionEvent>) ->
                 pc_recv_us: mono_us(),
                 phone_us,
             },
-            Msg::Started { ssrc, clock } => SessionEvent::Started { ssrc, clock },
+            Msg::Started {
+                ssrc,
+                clock,
+                camera,
+            } => SessionEvent::Started {
+                ssrc,
+                clock,
+                camera,
+            },
             Msg::Stopped { reason } => SessionEvent::Stopped { reason },
             Msg::Error { msg } => SessionEvent::PhoneError(msg),
             Msg::Stats {

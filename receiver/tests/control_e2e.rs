@@ -33,6 +33,9 @@ fn start_msg() -> Msg {
         bitrate: 4_000_000,
         udp_port: 5004,
         camera: None,
+        orientation: None,
+        capture_width: None,
+        capture_height: None,
     }
 }
 
@@ -157,7 +160,7 @@ fn start_stop_roundtrip() {
     ));
     h.send(start_msg()).unwrap();
     match next_non_pong(&rx, Duration::from_secs(2)) {
-        SessionEvent::Started { ssrc, clock } => {
+        SessionEvent::Started { ssrc, clock, .. } => {
             assert_eq!(Some(ssrc), phone.ssrc());
             assert_eq!(clock, "monotonic");
         }

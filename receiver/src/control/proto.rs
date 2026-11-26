@@ -46,6 +46,21 @@ impl CameraSettings {
     }
 }
 
+/// What the phone's camera reports in `started`: the field of view and
+/// orientation geometry the horizon lock needs. A wire type from the phone, so
+/// unknown fields are accepted (newer phones may add some).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraInfo {
+    /// Horizontal field of view of the capture, degrees.
+    pub hfov_deg: f32,
+    /// Camera2 `SENSOR_ORIENTATION`: 0, 90, 180 or 270.
+    pub sensor_orientation: u16,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    /// The phone sends orientation samples (RTP header extension) with frames.
+    pub orientation: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
@@ -97,6 +112,17 @@ pub enum Msg {
         /// Omitted when `None`: the phone then uses its own defaults.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         camera: Option<CameraSettings>,
+        /// Ask the phone to send orientation with each frame. Omitted when
+        /// `None` (horizon lock off): the start is then byte-identical to a
+        /// phone without the feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<bool>,
+        /// Capture size when it differs from the output size (horizon lock
+        /// crops from a larger capture).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_height: Option<u32>,
     },
     Stop,
     Ping {
@@ -109,6 +135,9 @@ pub enum Msg {
     Started {
         ssrc: u32,
         clock: String,
+        /// Absent from phones without the horizon-lock feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera: Option<CameraInfo>,
     },
     Stopped {
         reason: String,
@@ -198,6 +227,9 @@ mod tests {
                 bitrate: 4_000_000,
                 udp_port: 5004,
                 camera: None,
+                orientation: None,
+                capture_width: None,
+                capture_height: None,
             },
             Msg::Start {
                 width: 1280,
@@ -210,6 +242,9 @@ mod tests {
                     noise_reduction: Some(NoiseReduction::Fast),
                     sharpness: Some(0),
                 }),
+                orientation: None,
+                capture_width: None,
+                capture_height: None,
             },
             Msg::Stop,
             Msg::Ping { pc_us: -5 },
@@ -220,6 +255,7 @@ mod tests {
             Msg::Started {
                 ssrc: 7,
                 clock: s("boottime"),
+                camera: None,
             },
             Msg::Stopped {
                 reason: s("requested"),
@@ -278,6 +314,9 @@ mod tests {
             bitrate: 4_000_000,
             udp_port: 5004,
             camera: None,
+            orientation: None,
+            capture_width: None,
+            capture_height: None,
         };
         let body = serde_json::to_string(&m).unwrap();
         assert_eq!(
@@ -300,6 +339,9 @@ mod tests {
             bitrate: 4_000_000,
             udp_port: 5004,
             camera: Some(cam),
+            orientation: None,
+            capture_width: None,
+            capture_height: None,
         };
         let body = serde_json::to_string(&m).unwrap();
         assert!(
@@ -317,6 +359,88 @@ mod tests {
             r#"{"sharpness":2}"#
         );
         assert!(CameraSettings::default().is_empty() && !partial.is_empty());
+    }
+
+    fn start_with(orientation: Option<bool>, w: Option<u32>, h: Option<u32>) -> Msg {
+        Msg::Start {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: 4_000_000,
+            udp_port: 5004,
+            camera: None,
+            orientation,
+            capture_width: w,
+            capture_height: h,
+        }
+    }
+
+    #[test]
+    fn start_level_fields_roundtrip() {
+        let m = start_with(Some(true), Some(1440), Some(1080));
+        let body = serde_json::to_string(&m).unwrap();
+        assert!(
+            body.ends_with(r#""orientation":true,"capture_width":1440,"capture_height":1080}"#),
+            "{body}"
+        );
+        let got = read_msg(&mut framed(body.as_bytes()).as_slice()).unwrap();
+        assert_eq!(got, m);
+    }
+
+    #[test]
+    fn start_without_level_fields_unchanged() {
+        let body = serde_json::to_string(&start_with(None, None, None)).unwrap();
+        assert_eq!(
+            body,
+            r#"{"t":"start","width":1280,"height":720,"fps":30,"bitrate":4000000,"udp_port":5004}"#
+        );
+        let old = br#"{"t":"start","width":1280,"height":720,"fps":30,"bitrate":4000000,"udp_port":5004}"#;
+        let got = read_msg(&mut framed(old).as_slice()).unwrap();
+        assert_eq!(got, start_with(None, None, None));
+    }
+
+    #[test]
+    fn started_camera_roundtrip() {
+        let cam = CameraInfo {
+            hfov_deg: 66.5,
+            sensor_orientation: 90,
+            capture_width: 1440,
+            capture_height: 1080,
+            orientation: true,
+        };
+        let m = Msg::Started {
+            ssrc: 7,
+            clock: s("boottime"),
+            camera: Some(cam),
+        };
+        let body = serde_json::to_string(&m).unwrap();
+        assert!(
+            body.contains(r#""camera":{"hfov_deg":66.5,"sensor_orientation":90,"capture_width":1440,"capture_height":1080,"orientation":true}"#),
+            "{body}"
+        );
+        assert_eq!(
+            read_msg(&mut framed(body.as_bytes()).as_slice()).unwrap(),
+            m
+        );
+        let plain = Msg::Started {
+            ssrc: 7,
+            clock: s("boottime"),
+            camera: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"t":"started","ssrc":7,"clock":"boottime"}"#
+        );
+    }
+
+    #[test]
+    fn started_camera_tolerates_unknown_fields() {
+        let body = br#"{"t":"started","ssrc":7,"clock":"boottime","camera":{"hfov_deg":66.5,"sensor_orientation":270,"capture_width":1440,"capture_height":1080,"orientation":false,"lens":"wide"}}"#;
+        let Msg::Started { camera, .. } = read_msg(&mut framed(body).as_slice()).unwrap() else {
+            panic!("not started");
+        };
+        let cam = camera.unwrap();
+        assert_eq!((cam.sensor_orientation, cam.orientation), (270, false));
     }
 
     #[test]

@@ -82,8 +82,18 @@ pub fn format_status(s: &StatusSnapshot) -> String {
     } else {
         ""
     };
+    let level = match s.level.as_ref().map(|l| (l.state.as_str(), l)) {
+        None => String::new(),
+        Some(("on", l)) => format!(
+            "level:    on (roll {:.0}°, zoom {:.2}x)\n",
+            l.roll_deg, l.zoom
+        ),
+        Some(("off", _)) => "level:    off\n".to_string(),
+        Some(("no_orientation", _)) => "level:    no orientation from phone\n".to_string(),
+        Some((other, _)) => format!("level:    {}\n", sanitize(other)),
+    };
     format!(
-        "phone:    {phone}\nconsumer: {consumer}\nlatency:  {latency}\nnetwork:  {network}\nphone:    {phone_stats}\n{hint}"
+        "phone:    {phone}\nconsumer: {consumer}\nlatency:  {latency}\nnetwork:  {network}\nphone:    {phone_stats}\n{level}{hint}"
     )
 }
 

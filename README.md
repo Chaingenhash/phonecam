@@ -98,7 +98,15 @@ bitrate = 4000000       # bps asked of the phone's encoder (100000..50000000)
 edge = "hq"             # sharpening: off | fast | hq            [hq]
 noise_reduction = "minimal"  # off | fast | hq | minimal        [minimal]
 sharpness = 4           # 0..6, Qualcomm phones only (ignored elsewhere) [4]
+
+[level]                 # horizon lock: keeps the picture level when the phone tilts
+enabled = true          # false = today's plain stream, no orientation asked of the phone
+smooth_s = 0.25         # roll smoothing in seconds, 0..5
+capture_width = 1440    # the phone captures this larger size and the daemon crops
+capture_height = 1080   # the output to `width` x `height`; even, >= output, <= 4096
 ```
+
+The horizon lock needs a phone that reports its orientation; `phonecam status` shows `level:` as `on`, `off` or `no orientation from phone`. Levelling crops into a larger capture, which costs a little latency. If that matters, set `capture_width = 1280` and `capture_height = 960`: a smaller capture, lower latency, less room to rotate before the picture zooms in.
 
 The phone skips any camera setting its camera does not support. Unknown keys or sections anywhere in the file stop the daemon with an error, so typos don't go unnoticed.
 

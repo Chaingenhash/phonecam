@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use fake_phone::FakePhone;
 use phonecam::card::Banner;
+use phonecam::config::LevelSettings;
 use phonecam::control::client::SessionEvent;
 use phonecam::control::crypto::Key32;
 use phonecam::control::pairing::Pairing;
-use phonecam::control::proto::{CameraSettings, EdgeMode, Msg};
+use phonecam::control::proto::{CameraInfo, CameraSettings, EdgeMode, Msg};
 use phonecam::daemon::{self, Action, DaemonConfig, DaemonCore, DaemonInput};
 use phonecam::discovery::PhoneEndpoint;
 use phonecam::packetize::packetize;
@@ -47,6 +48,11 @@ fn cfg() -> DaemonConfig {
         bind: "0.0.0.0".parse().unwrap(),
         log_usage: false,
         camera: None,
+        // Off: the other tests see today's plain start.
+        level: LevelSettings {
+            enabled: false,
+            ..LevelSettings::default()
+        },
     }
 }
 
@@ -84,6 +90,9 @@ fn start_msg() -> Msg {
         bitrate: 4_000_000,
         udp_port: 5004,
         camera: None,
+        orientation: None,
+        capture_width: None,
+        capture_height: None,
     }
 }
 
@@ -100,6 +109,7 @@ fn started(ssrc: u32) -> DaemonInput {
     session(SessionEvent::Started {
         ssrc,
         clock: "monotonic".into(),
+        camera: None,
     })
 }
 
@@ -841,6 +851,9 @@ fn daemon_threads_drive_a_fake_phone() {
         bitrate: 4_000_000,
         udp_port: port,
         camera: None,
+        orientation: None,
+        capture_width: None,
+        capture_height: None,
     };
     assert!(phone.wait_received(s(3), |m| *m == want));
     assert!(wait_until(s(3), || d.status().streaming));
@@ -1080,4 +1093,148 @@ fn banner_phone_error_until_started_again() {
         t0,
     );
     assert_eq!(c.banner(), Banner::NoSignal);
+}
+
+fn level_cfg(enabled: bool) -> DaemonConfig {
+    DaemonConfig {
+        level: LevelSettings {
+            enabled,
+            ..LevelSettings::default()
+        },
+        ..cfg()
+    }
+}
+
+fn camera_info(orientation: bool) -> CameraInfo {
+    CameraInfo {
+        hfov_deg: 66.5,
+        sensor_orientation: 90,
+        capture_width: 1440,
+        capture_height: 1080,
+        orientation,
+    }
+}
+
+fn started_with(ssrc: u32, camera: Option<CameraInfo>) -> DaemonInput {
+    session(SessionEvent::Started {
+        ssrc,
+        clock: "monotonic".into(),
+        camera,
+    })
+}
+
+fn core_with(config: DaemonConfig) -> (DaemonCore, Instant) {
+    let t0 = Instant::now();
+    let mut c = DaemonCore::with_clock(config, Some(pairing()), t0, BASE_US);
+    let a = "192.168.1.83:5005";
+    let mut acts = c.handle(DaemonInput::Endpoint(endpoint(PHONE_ID, a)), t0);
+    acts.extend(c.tick(t0));
+    assert_eq!(connects(&acts), vec![addr(a)]);
+    c.handle(session(SessionEvent::Authenticated), t0);
+    (c, t0)
+}
+
+#[test]
+fn start_asks_for_orientation_when_enabled() {
+    let (mut c, t0) = core_with(level_cfg(true));
+    let sent = sends(&c.handle(DaemonInput::Usage(1), t0 + s(1)));
+    match sent.as_slice() {
+        [Msg::Start {
+            orientation,
+            capture_width,
+            capture_height,
+            ..
+        }] => assert_eq!(
+            (*orientation, *capture_width, *capture_height),
+            (Some(true), Some(1440), Some(1080))
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn start_plain_when_level_disabled() {
+    let (mut c, t0) = core_with(level_cfg(false));
+    let sent = sends(&c.handle(DaemonInput::Usage(1), t0 + s(1)));
+    assert_eq!(sent, vec![start_msg()]);
+    assert!(matches!(
+        sent.as_slice(),
+        [Msg::Start {
+            orientation: None,
+            capture_width: None,
+            capture_height: None,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn started_camera_emits_level_action() {
+    let cam = camera_info(true);
+    let (mut c, t0) = core_with(level_cfg(true));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    let acts = c.handle(started_with(1, Some(cam)), t0 + s(1));
+    assert!(acts.contains(&Action::Level(Some(cam))), "{acts:?}");
+    assert_eq!(status(&c).level.unwrap().state, "on");
+
+    // No camera info (old phone): nothing to level with.
+    let (mut c, t0) = core_with(level_cfg(true));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    let acts = c.handle(started_with(1, None), t0 + s(1));
+    assert!(acts.contains(&Action::Level(None)), "{acts:?}");
+    assert_eq!(status(&c).level.unwrap().state, "no_orientation");
+
+    // Phone without the sensor.
+    let (mut c, t0) = core_with(level_cfg(true));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    c.handle(started_with(1, Some(camera_info(false))), t0 + s(1));
+    assert_eq!(status(&c).level.unwrap().state, "no_orientation");
+
+    // Disabled: the camera info is ignored.
+    let (mut c, t0) = core_with(level_cfg(false));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    let acts = c.handle(started_with(1, Some(cam)), t0 + s(1));
+    assert!(acts.contains(&Action::Level(None)), "{acts:?}");
+    assert_eq!(status(&c).level.unwrap().state, "off");
+}
+
+#[test]
+fn surviving_stream_gets_current_start() {
+    // The phone kept streaming from an earlier session: `started` arrives on
+    // (re)connect before the daemon sent any start. Once someone watches it
+    // must get the current start (the stream may carry older settings).
+    let (mut c, t0) = core_with(level_cfg(true));
+    let acts = c.handle(started_with(9, Some(camera_info(true))), t0);
+    assert!(sends(&acts).is_empty(), "nobody watches yet: {acts:?}");
+    let sent = sends(&c.handle(DaemonInput::Usage(1), t0 + s(1)));
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Msg::Start {
+                orientation: Some(true),
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+    // Only once per session.
+    assert!(sends(&c.tick(t0 + s(2))).is_empty());
+
+    // Same after a reconnect with the consumer still active: one start, and
+    // the phone's `started` right behind it adds no second one.
+    c.handle(session(SessionEvent::Closed("eof".into())), t0 + s(3));
+    let acts = c.tick(t0 + s(5));
+    assert_eq!(connects(&acts), vec![addr("192.168.1.83:5005")]);
+    let acts = c.handle(session(SessionEvent::Authenticated), t0 + s(5));
+    assert_eq!(sends(&acts).len(), 1, "{acts:?}");
+    assert!(sends(&c.handle(started_with(9, None), t0 + s(5))).is_empty());
+
+    // A normal start/started exchange adds no second start.
+    let (mut c, t0) = core_with(level_cfg(true));
+    assert_eq!(sends(&c.handle(DaemonInput::Usage(1), t0)).len(), 1);
+    assert!(sends(&c.handle(started_with(1, None), t0)).is_empty());
+
+    // Nobody watching: no start.
+    let (mut c, t0) = core_with(level_cfg(true));
+    assert!(sends(&c.handle(started_with(1, None), t0)).is_empty());
 }

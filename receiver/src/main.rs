@@ -8,7 +8,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use phonecam::cli;
-use phonecam::config::{config_path, load_config, pairing_path, Config};
+use phonecam::config::{
+    config_path, load_config, pairing_path, Config, LevelConfig, LevelSettings,
+};
 use phonecam::control::proto::CameraSettings;
 use phonecam::daemon::{self, DaemonConfig};
 use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
@@ -88,6 +90,39 @@ fn check_dimension(v: u32) -> Result<u32, String> {
     Ok(v)
 }
 
+/// Largest capture side the horizon lock accepts.
+const MAX_CAPTURE: u32 = 4096;
+/// Longest roll smoothing, seconds.
+const MAX_SMOOTH_S: f32 = 5.0;
+
+/// `[level]` over its defaults, checked against the output size.
+fn level_settings(l: LevelConfig, width: u32, height: u32) -> anyhow::Result<LevelSettings> {
+    let d = LevelSettings::default();
+    let s = LevelSettings {
+        enabled: l.enabled.unwrap_or(d.enabled),
+        smooth_s: l.smooth_s.unwrap_or(d.smooth_s),
+        capture_width: l.capture_width.unwrap_or(d.capture_width),
+        capture_height: l.capture_height.unwrap_or(d.capture_height),
+    };
+    if !(0.0..=MAX_SMOOTH_S).contains(&s.smooth_s) {
+        anyhow::bail!(
+            "config level.smooth_s: must be between 0 and {MAX_SMOOTH_S}, got {}",
+            s.smooth_s
+        );
+    }
+    for (key, v, out) in [
+        ("capture_width", s.capture_width, width),
+        ("capture_height", s.capture_height, height),
+    ] {
+        if v % 2 != 0 || v > MAX_CAPTURE || v < out {
+            anyhow::bail!(
+                "config level.{key}: must be even, at least the output size ({out}) and at most {MAX_CAPTURE}, got {v}"
+            );
+        }
+    }
+    Ok(s)
+}
+
 /// Command line over config file over defaults.
 fn daemon_config(
     args: &Args,
@@ -116,13 +151,17 @@ fn daemon_config(
             );
         }
     }
+    let width = dim(args.width, config.width, "width", DEFAULT_WIDTH)?;
+    let height = dim(args.height, config.height, "height", DEFAULT_HEIGHT)?;
+    let level = level_settings(config.level.unwrap_or_default(), width, height)?;
     Ok(DaemonConfig {
-        width: dim(args.width, config.width, "width", DEFAULT_WIDTH)?,
-        height: dim(args.height, config.height, "height", DEFAULT_HEIGHT)?,
+        width,
+        height,
         fps: DEFAULT_FPS,
         bitrate,
         udp_port: args.port,
         camera: config.camera.filter(|c| !c.is_empty()),
+        level,
         grace: Duration::from_secs(config.grace_s.unwrap_or(DEFAULT_GRACE_S)),
         phone_override: config.phone_addr()?,
         pairing_path: pairing_path.to_path_buf(),
@@ -304,6 +343,89 @@ mod tests {
                 .camera,
             None
         );
+    }
+
+    fn level_cfg(l: LevelConfig) -> Config {
+        Config {
+            level: Some(l),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn config_level_defaults() {
+        let c = daemon_config(&args(&[]), &Config::default(), Path::new("/p.json")).unwrap();
+        assert_eq!(
+            c.level,
+            LevelSettings {
+                enabled: true,
+                smooth_s: 0.25,
+                capture_width: 1440,
+                capture_height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn config_level_overrides() {
+        let file = level_cfg(LevelConfig {
+            enabled: Some(false),
+            smooth_s: Some(1.5),
+            capture_width: Some(1280),
+            capture_height: Some(960),
+        });
+        let c = daemon_config(&args(&[]), &file, Path::new("/p.json")).unwrap();
+        assert_eq!(
+            c.level,
+            LevelSettings {
+                enabled: false,
+                smooth_s: 1.5,
+                capture_width: 1280,
+                capture_height: 960
+            }
+        );
+    }
+
+    #[test]
+    fn config_level_rejects_bad_values() {
+        let bad = [
+            LevelConfig {
+                smooth_s: Some(-1.0),
+                ..Default::default()
+            },
+            LevelConfig {
+                smooth_s: Some(5.5),
+                ..Default::default()
+            },
+            LevelConfig {
+                smooth_s: Some(f32::NAN),
+                ..Default::default()
+            },
+            LevelConfig {
+                capture_width: Some(1281),
+                ..Default::default()
+            },
+            LevelConfig {
+                capture_height: Some(1081),
+                ..Default::default()
+            },
+            // Smaller than the 1280x720 output.
+            LevelConfig {
+                capture_width: Some(1024),
+                capture_height: Some(768),
+                ..Default::default()
+            },
+            LevelConfig {
+                capture_width: Some(4098),
+                ..Default::default()
+            },
+        ];
+        for l in bad {
+            assert!(
+                daemon_config(&args(&[]), &level_cfg(l), Path::new("/p.json")).is_err(),
+                "{l:?}"
+            );
+        }
     }
 
     #[test]

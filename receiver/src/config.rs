@@ -12,6 +12,12 @@
 //! edge = "hq"           # off | fast | hq
 //! noise_reduction = "minimal"  # off | fast | hq | minimal
 //! sharpness = 4         # 0..=6 (Qualcomm phones only)
+//!
+//! [level]               # horizon lock; each key optional
+//! enabled = true
+//! smooth_s = 0.25       # 0..=5 seconds of roll smoothing
+//! capture_width = 1440  # even, >= width, <= 4096
+//! capture_height = 1080
 //! ```
 
 use std::io;
@@ -38,6 +44,7 @@ pub struct Config {
     pub bitrate: Option<u32>,
     /// Unknown keys inside `[camera]` are errors (typos would otherwise be silent).
     pub camera: Option<CameraSettings>,
+    pub level: Option<LevelConfig>,
 }
 
 impl Config {
@@ -56,6 +63,37 @@ impl Config {
             return Ok(Some(SocketAddr::new(ip, port)));
         }
         bail!("config: phone = {phone:?} is not an IP address or ip:port")
+    }
+}
+
+/// The `[level]` section: horizon lock. Unknown keys are errors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelConfig {
+    pub enabled: Option<bool>,
+    pub smooth_s: Option<f32>,
+    pub capture_width: Option<u32>,
+    pub capture_height: Option<u32>,
+}
+
+/// The horizon lock's settings with defaults applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelSettings {
+    pub enabled: bool,
+    /// Roll smoothing time constant, seconds.
+    pub smooth_s: f32,
+    pub capture_width: u32,
+    pub capture_height: u32,
+}
+
+impl Default for LevelSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            smooth_s: 0.25,
+            capture_width: 1440,
+            capture_height: 1080,
+        }
     }
 }
 
@@ -147,6 +185,28 @@ mod tests {
                 sharpness: Some(4),
             })
         );
+    }
+
+    #[test]
+    fn config_parses_level_and_rejects_typos() {
+        let p = tmp("level").join("config.toml");
+        std::fs::write(
+            &p,
+            "[level]\nenabled = false\nsmooth_s = 0.5\ncapture_width = 1280\ncapture_height = 960\n",
+        )
+        .unwrap();
+        let c = load_config(&p).unwrap();
+        assert_eq!(
+            c.level,
+            Some(LevelConfig {
+                enabled: Some(false),
+                smooth_s: Some(0.5),
+                capture_width: Some(1280),
+                capture_height: Some(960),
+            })
+        );
+        std::fs::write(&p, "[level]\nsmooth = 1\n").unwrap();
+        assert!(load_config(&p).is_err());
     }
 
     #[test]

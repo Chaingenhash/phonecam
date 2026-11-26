@@ -42,6 +42,8 @@ pub enum StatusRequest {
     Start,
 }
 
+// One short-lived reply per request: boxing the snapshot would only add churn.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "r", rename_all = "snake_case")]
 pub enum StatusReply {
@@ -91,6 +93,18 @@ pub struct StatusSnapshot {
     /// Android refused the phone camera (app not started from the screen).
     #[serde(default)]
     pub camera_blocked: bool,
+    /// Horizon lock; absent from daemons without the feature.
+    #[serde(default)]
+    pub level: Option<LevelStatus>,
+}
+
+/// The horizon lock as `phonecam status` shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LevelStatus {
+    /// `"on"`, `"off"` or `"no_orientation"`.
+    pub state: String,
+    pub roll_deg: f32,
+    pub zoom: f32,
 }
 
 fn my_uid() -> u32 {

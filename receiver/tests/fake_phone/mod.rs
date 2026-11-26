@@ -673,5 +673,6 @@ fn started(ssrc: u32) -> Msg {
     Msg::Started {
         ssrc,
         clock: "monotonic".into(),
+        camera: None,
     }
 }

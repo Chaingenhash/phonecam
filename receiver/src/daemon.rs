@@ -40,11 +40,12 @@ use anyhow::Context;
 use log::{debug, info, warn};
 
 use crate::card::Banner;
+use crate::config::LevelSettings;
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
 };
-use crate::control::proto::{CameraSettings, Msg};
+use crate::control::proto::{CameraInfo, CameraSettings, Msg};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
@@ -99,6 +100,8 @@ pub struct DaemonConfig {
     pub udp_port: u16,
     /// Sent in `start`; `None` = phone defaults.
     pub camera: Option<CameraSettings>,
+    /// Horizon lock.
+    pub level: LevelSettings,
     /// Keep streaming this long after the last consumer leaves.
     pub grace: Duration,
     /// Config `phone = "ip[:port]"`: connect there instead of using mDNS.
@@ -152,6 +155,9 @@ pub enum Action {
     /// A new stream started (new SSRC). The core has already reset its own
     /// RTP clock; the shell only logs it.
     ResetRtpClock,
+    /// The phone started streaming: level with this camera info. `None` when
+    /// the phone sent none or the horizon lock is disabled.
+    Level(Option<CameraInfo>),
     /// The placeholder's message changed (see [`DaemonCore::banner`]).
     Banner(Banner),
 }
@@ -205,6 +211,10 @@ pub struct DaemonCore {
     /// The phone error was Android refusing the camera (app not started from
     /// the screen); cleared with `phone_error`.
     camera_blocked: bool,
+    /// A `start` went out on the current control session.
+    start_sent_this_session: bool,
+    /// Camera info from the phone's latest `started`.
+    camera_info: Option<CameraInfo>,
     /// While `camera_blocked` and a consumer watches: when to ask again
     /// (the user may have opened the app on the phone meanwhile).
     blocked_retry_at: Option<Instant>,
@@ -258,6 +268,8 @@ impl DaemonCore {
             streamed_for_consumer: false,
             phone_error: false,
             camera_blocked: false,
+            start_sent_this_session: false,
+            camera_info: None,
             blocked_retry_at: None,
             banner_sent: None,
             latency_warned: None,
@@ -397,6 +409,7 @@ impl DaemonCore {
                 self.rejected = false;
                 self.next_attempt = None;
                 self.clock = ClockSync::new();
+                self.start_sent_this_session = false;
                 self.od.on_session(true);
                 self.allowed_until = None;
                 self.set_allowed(Some(addr.ip()), acts);
@@ -420,8 +433,10 @@ impl DaemonCore {
                     }
                 }
             }
-            SessionEvent::Started { .. } => {
+            SessionEvent::Started { camera, .. } => {
                 if let Conn::Connected(_) = self.conn {
+                    self.camera_info = camera;
+                    acts.push(Action::Level(camera.filter(|_| self.cfg.level.enabled)));
                     self.od.on_phone_started();
                     self.od.arm_idle_stop(now);
                     self.streaming = true;
@@ -475,6 +490,7 @@ impl DaemonCore {
         self.od.on_session(false);
         self.streaming = false;
         self.phone_stats = None;
+        self.camera_info = None;
     }
 
     fn on_frame(&mut self, pc_us: i64, rtp_ts: u32) {
@@ -556,12 +572,25 @@ impl DaemonCore {
         if let Some(cmd) = self.od.poll(now) {
             acts.push(Action::Send(match cmd {
                 Command::Start => {
+                    self.start_sent_this_session = true;
                     self.phone_error = false;
                     self.camera_blocked = false;
                     self.start_msg()
                 }
                 Command::Stop => Msg::Stop,
             }));
+        }
+        // A stream that survived a control reconnect (or a daemon restart) was
+        // started by an earlier session, maybe with older settings: once
+        // someone watches, send the current start. The phone no-ops one that
+        // is identical to the running stream.
+        if matches!(self.conn, Conn::Connected(_))
+            && self.od.consumer_active()
+            && self.streaming
+            && !self.start_sent_this_session
+        {
+            self.start_sent_this_session = true;
+            acts.push(Action::Send(self.start_msg()));
         }
         if !self.od.consumer_active() {
             self.streamed_for_consumer = false;
@@ -593,6 +622,7 @@ impl DaemonCore {
     }
 
     fn start_msg(&self) -> Msg {
+        let level = self.cfg.level.enabled;
         Msg::Start {
             width: self.cfg.width,
             height: self.cfg.height,
@@ -600,6 +630,26 @@ impl DaemonCore {
             bitrate: self.cfg.bitrate,
             udp_port: self.cfg.udp_port,
             camera: self.cfg.camera,
+            orientation: level.then_some(true),
+            capture_width: level.then_some(self.cfg.level.capture_width),
+            capture_height: level.then_some(self.cfg.level.capture_height),
+        }
+    }
+
+    /// `"off"`, `"no_orientation"` or `"on"`. Roll and zoom come from the
+    /// video pipeline (Task 5); until then they read 0 and 1.
+    fn level_status(&self) -> status::LevelStatus {
+        let state = if !self.cfg.level.enabled {
+            "off"
+        } else if self.camera_info.is_some_and(|c| c.orientation) {
+            "on"
+        } else {
+            "no_orientation"
+        };
+        status::LevelStatus {
+            state: state.into(),
+            roll_deg: 0.0,
+            zoom: 1.0,
         }
     }
 
@@ -652,6 +702,7 @@ impl DaemonCore {
             battery_c: ps.map(|s| s.battery_c),
             usage_watch_lost: self.usage_watch_lost,
             camera_blocked: self.camera_blocked,
+            level: Some(self.level_status()),
         })
     }
 
@@ -936,6 +987,8 @@ enum VideoCtl {
     Allow(Option<IpAddr>),
     /// The placeholder's message.
     Banner(Banner),
+    /// Camera info for the horizon lock (`None` = off or unavailable).
+    Level(Option<CameraInfo>),
 }
 
 /// Plan 1's receive loop plus the source filter. Returns on `stop` or error.
@@ -962,6 +1015,8 @@ fn video_loop<S: FrameSink>(
             match c {
                 VideoCtl::Allow(a) => allowed = a,
                 VideoCtl::Banner(b) => pipeline.set_banner(b),
+                // Task 5 wires this into the pipeline; for now it is only logged.
+                VideoCtl::Level(cam) => debug!("horizon lock camera info: {cam:?}"),
             }
         }
         match sock.recv_from(&mut buf) {
@@ -1374,6 +1429,10 @@ impl Shell {
                     let _ = self.video_tx.send(VideoCtl::Allow(ip));
                 }
                 Action::ResetRtpClock => debug!("new stream: RTP clock reset"),
+                Action::Level(cam) => {
+                    debug!("horizon lock camera info: {cam:?}");
+                    let _ = self.video_tx.send(VideoCtl::Level(cam));
+                }
                 Action::Banner(b) => {
                     debug!("placeholder: {}", b.text());
                     let _ = self.video_tx.send(VideoCtl::Banner(b));
@@ -1414,7 +1473,7 @@ fn control_loop(mut sh: Shell, rx: Receiver<ShellInput>) {
                     SessionEvent::AuthRejected => {
                         warn!("the phone rejected our credentials (re-pair with `phonecam pair`)")
                     }
-                    SessionEvent::Started { ssrc, clock } => {
+                    SessionEvent::Started { ssrc, clock, .. } => {
                         info!("phone streaming (ssrc={ssrc:#010x}, clock={clock})")
                     }
                     SessionEvent::Stopped { reason } => info!("phone stopped streaming: {reason}"),

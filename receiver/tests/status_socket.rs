@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use fake_phone::{CodeEntry, FakePhone};
 use phonecam::cli;
+use phonecam::config::LevelSettings;
 use phonecam::control::pairing::load_pairing;
 use phonecam::daemon::{self, DaemonConfig};
 use phonecam::sink::FrameSink;
 use phonecam::status::{
-    self, socket_path_for, StatusClient, StatusReply, StatusRequest, StatusSnapshot, NOT_RUNNING,
+    self, socket_path_for, LevelStatus, StatusClient, StatusReply, StatusRequest, StatusSnapshot,
+    NOT_RUNNING,
 };
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -44,7 +46,45 @@ fn snapshot() -> StatusSnapshot {
         battery_c: Some(31.0),
         usage_watch_lost: false,
         camera_blocked: false,
+        level: None,
     }
+}
+
+#[test]
+fn status_shows_level_line() {
+    let line = |level| {
+        let s = StatusSnapshot {
+            level,
+            ..snapshot()
+        };
+        cli::format_status(&s)
+    };
+    let on = line(Some(LevelStatus {
+        state: "on".into(),
+        roll_deg: 12.4,
+        zoom: 1.18,
+    }));
+    assert!(
+        on.contains("\nlevel:    on (roll 12°, zoom 1.18x)\n"),
+        "{on}"
+    );
+    let off = line(Some(LevelStatus {
+        state: "off".into(),
+        roll_deg: 0.0,
+        zoom: 1.0,
+    }));
+    assert!(off.contains("\nlevel:    off\n"), "{off}");
+    let none = line(Some(LevelStatus {
+        state: "no_orientation".into(),
+        roll_deg: 0.0,
+        zoom: 1.0,
+    }));
+    assert!(
+        none.contains("\nlevel:    no orientation from phone\n"),
+        "{none}"
+    );
+    // Old daemon without the field: no line at all.
+    assert!(!line(None).contains("level:"));
 }
 
 #[test]
@@ -393,6 +433,10 @@ fn daemon_cfg(phone: &FakePhone, pairing_path: PathBuf) -> DaemonConfig {
         bind: "127.0.0.1".parse().unwrap(),
         log_usage: false,
         camera: None,
+        level: LevelSettings {
+            enabled: false,
+            ..LevelSettings::default()
+        },
     }
 }
 
