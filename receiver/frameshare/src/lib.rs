@@ -188,10 +188,9 @@ pub fn yuyv_to_nv12(src: &[u8], width: usize, height: usize, dst: &mut [u8]) {
         let a = &src[2 * r * width * 2..(2 * r + 1) * width * 2];
         let b = &src[(2 * r + 1) * width * 2..(2 * r + 2) * width * 2];
         let uv = &mut uv_plane[r * width..(r + 1) * width];
-        for (i, pair) in uv.chunks_exact_mut(2).enumerate() {
-            let k = i * 4;
-            pair[0] = ((a[k + 1] as u16 + b[k + 1] as u16 + 1) / 2) as u8;
-            pair[1] = ((a[k + 3] as u16 + b[k + 3] as u16 + 1) / 2) as u8;
+        let avg = |k: usize| (a[k] as u16 + b[k] as u16).div_ceil(2) as u8;
+        for (i, pair) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [avg(i * 4 + 1), avg(i * 4 + 3)];
         }
     }
 }
@@ -200,7 +199,7 @@ pub fn yuyv_to_nv12(src: &[u8], width: usize, height: usize, dst: &mut [u8]) {
 pub fn read_output_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.trim().split_once('x')?;
     let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
-    let ok = |v: u32, max: u32| (2..=max).contains(&v) && v % 2 == 0;
+    let ok = |v: u32, max: u32| (2..=max).contains(&v) && v.is_multiple_of(2);
     (ok(w, MAX_W) && ok(h, MAX_H)).then_some((w, h))
 }
 
