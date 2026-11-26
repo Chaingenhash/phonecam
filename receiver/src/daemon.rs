@@ -86,6 +86,9 @@ pub const PAIR_CODE_WAIT: Duration = Duration::from_secs(125);
 /// The pairing worker waits this long for the control thread to save.
 const PAIR_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Start of the phone's `error` text when Android refused the camera.
+pub const CAMERA_BLOCKED_PREFIX: &str = "camera_blocked:";
+
 pub struct DaemonConfig {
     pub width: u32,
     pub height: u32,
@@ -197,6 +200,9 @@ pub struct DaemonCore {
     /// The phone reported a camera error or an error stop; cleared when a
     /// `start` goes out or the phone starts streaming.
     phone_error: bool,
+    /// The phone error was Android refusing the camera (app not started from
+    /// the screen); cleared with `phone_error`.
+    camera_blocked: bool,
     /// The banner last announced with [`Action::Banner`].
     banner_sent: Option<Banner>,
     /// When "latency sample out of range" was last logged.
@@ -246,6 +252,7 @@ impl DaemonCore {
             usage_watch_lost: false,
             streamed_for_consumer: false,
             phone_error: false,
+            camera_blocked: false,
             banner_sent: None,
             latency_warned: None,
             base: (base, base_us),
@@ -414,6 +421,7 @@ impl DaemonCore {
                     self.streaming = true;
                     self.streamed_for_consumer = true;
                     self.phone_error = false;
+                    self.camera_blocked = false;
                     // The phone settles its pong clock with `started` (the
                     // clock of the encoder's timestamps): earlier pongs may
                     // be on another clock.
@@ -429,10 +437,11 @@ impl DaemonCore {
                 self.streaming = false;
                 self.phone_error |= !requested;
             }
-            SessionEvent::PhoneError(_) => {
+            SessionEvent::PhoneError(msg) => {
                 self.od.on_phone_stopped(false);
                 self.streaming = false;
                 self.phone_error = true;
+                self.camera_blocked = msg.starts_with(CAMERA_BLOCKED_PREFIX);
             }
             SessionEvent::Pong {
                 pc_send_us,
@@ -534,6 +543,7 @@ impl DaemonCore {
             acts.push(Action::Send(match cmd {
                 Command::Start => {
                     self.phone_error = false;
+                    self.camera_blocked = false;
                     self.start_msg()
                 }
                 Command::Stop => Msg::Stop,
@@ -556,6 +566,7 @@ impl DaemonCore {
         }
         let consumer = self.od.consumer_active();
         match self.conn {
+            Conn::Connected(_) if self.camera_blocked => Banner::CameraBlocked,
             Conn::Connected(_) if self.phone_error => Banner::PhoneError,
             // Once streaming, frames cover the card; if they stall it is
             // plain "no signal".
@@ -626,6 +637,7 @@ impl DaemonCore {
             phone_dropped_aus: ps.map(|s| s.dropped_aus),
             battery_c: ps.map(|s| s.battery_c),
             usage_watch_lost: self.usage_watch_lost,
+            camera_blocked: self.camera_blocked,
         })
     }
 

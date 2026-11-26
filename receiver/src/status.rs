@@ -88,6 +88,9 @@ pub struct StatusSnapshot {
     /// start/stop is off until the daemon restarts.
     #[serde(default)]
     pub usage_watch_lost: bool,
+    /// Android refused the phone camera (app not started from the screen).
+    #[serde(default)]
+    pub camera_blocked: bool,
 }
 
 fn my_uid() -> u32 {

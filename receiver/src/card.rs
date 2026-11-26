@@ -20,10 +20,12 @@ pub enum Banner {
     Starting,
     Rejected,
     PhoneError,
+    /// Android refused the camera: the app must be opened on the phone once.
+    CameraBlocked,
 }
 
 impl Banner {
-    pub const ALL: [Banner; 7] = [
+    pub const ALL: [Banner; 8] = [
         Banner::NoSignal,
         Banner::Unpaired,
         Banner::Connecting,
@@ -31,6 +33,7 @@ impl Banner {
         Banner::Starting,
         Banner::Rejected,
         Banner::PhoneError,
+        Banner::CameraBlocked,
     ];
 
     /// ASCII only: the font has no other glyphs.
@@ -43,6 +46,7 @@ impl Banner {
             Banner::Starting => "Starting phone camera...",
             Banner::Rejected => "Phone rejected this PC - run: phonecam pair",
             Banner::PhoneError => "Phone camera error - see phonecam status",
+            Banner::CameraBlocked => "Phone camera blocked - open phonecam on the phone once",
         }
     }
 

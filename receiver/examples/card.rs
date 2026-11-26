@@ -31,6 +31,7 @@ fn slug(b: Banner) -> &'static str {
         Banner::Starting => "starting",
         Banner::Rejected => "rejected",
         Banner::PhoneError => "error",
+        Banner::CameraBlocked => "blocked",
     }
 }
 

@@ -43,7 +43,19 @@ fn snapshot() -> StatusSnapshot {
         phone_dropped_aus: Some(0),
         battery_c: Some(31.0),
         usage_watch_lost: false,
+        camera_blocked: false,
     }
+}
+
+#[test]
+fn status_shows_camera_blocked_hint() {
+    assert!(!cli::format_status(&snapshot()).contains("blocked"));
+    let s = StatusSnapshot {
+        camera_blocked: true,
+        ..snapshot()
+    };
+    let text = cli::format_status(&s);
+    assert!(text.contains("open phonecam on the phone once"), "{text}");
 }
 
 #[test]

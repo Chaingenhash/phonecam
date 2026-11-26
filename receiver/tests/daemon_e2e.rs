@@ -981,6 +981,39 @@ fn banner_rejected() {
 }
 
 #[test]
+fn camera_blocked_banner_until_started() {
+    let (mut c, t0) = connected("10.0.0.2:5005");
+    c.handle(DaemonInput::Usage(1), t0);
+    let acts = c.handle(
+        session(SessionEvent::PhoneError(
+            "camera_blocked: CAMERA_DISABLED (1)".into(),
+        )),
+        t0,
+    );
+    assert_eq!(banners(&acts), vec![Banner::CameraBlocked]);
+    assert!(status(&c).camera_blocked);
+    // The user opens the app; a manual start asks again and the camera starts.
+    let (tx, _rx) = mpsc::channel();
+    c.handle(DaemonInput::Status(StatusRequest::Start, tx), t0 + s(1));
+    c.handle(started(2), t0 + s(2));
+    assert_ne!(c.banner(), Banner::CameraBlocked);
+    assert!(!status(&c).camera_blocked);
+}
+
+#[test]
+fn other_phone_errors_keep_generic_banner() {
+    let (mut c, t0) = connected("10.0.0.2:5005");
+    c.handle(DaemonInput::Usage(1), t0);
+    c.handle(started(1), t0);
+    let acts = c.handle(
+        session(SessionEvent::PhoneError("camera: error 4".into())),
+        t0,
+    );
+    assert_eq!(banners(&acts), vec![Banner::PhoneError]);
+    assert!(!status(&c).camera_blocked);
+}
+
+#[test]
 fn banner_phone_error_until_started_again() {
     for stop in [
         SessionEvent::PhoneError("camera gone".into()),

@@ -77,8 +77,13 @@ pub fn format_status(s: &StatusSnapshot) -> String {
                 .map_or_else(|| "-".into(), |b| format!("{b:.0}")),
         )
     };
+    let hint = if s.camera_blocked {
+        "hint:     phone camera blocked by Android - open phonecam on the phone once\n"
+    } else {
+        ""
+    };
     format!(
-        "phone:    {phone}\nconsumer: {consumer}\nlatency:  {latency}\nnetwork:  {network}\nphone:    {phone_stats}\n"
+        "phone:    {phone}\nconsumer: {consumer}\nlatency:  {latency}\nnetwork:  {network}\nphone:    {phone_stats}\n{hint}"
     )
 }
 
