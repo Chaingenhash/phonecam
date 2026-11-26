@@ -25,8 +25,10 @@ with a little shake smoothing. Today nothing handles rotation at all: an upright
 1. Horizon level within ±1° in steady state, any roll in −180…180°.
 2. Never an empty/black corner in the output.
 3. Small shakes (hand bumps, a few degrees, > ~3 Hz) visibly calmer.
-4. Added capture→device latency ≤ 10 ms p50 vs today's ~95–105 ms; no frame
-   buffering for smoothing (causal filters only).
+4. Added capture→device latency ≤ 20 ms p50 (user accepted ~+15 ms for
+   1440×1080 sharpness); no frame buffering for smoothing (causal filters only).
+   `capture_width = 1280, capture_height = 960` in config is the documented
+   lower-latency fallback.
 5. Works with an old phone app (no orientation data): plain centre crop, no
    levelling, no error.
 
@@ -42,6 +44,24 @@ with a little shake smoothing. Today nothing handles rotation at all: an upright
 - Black corners, ever. Visible jitter of the zoom or angle when the phone is still.
 - Latency creep or a CPU cost that drops frames on the laptop.
 - Breaking the existing stream for users who turn the feature off.
+
+## Measured before design (Nothing A059, WiFi, phone propped, no warp yet)
+
+| Capture | p50 | p95 | decode+write |
+|---|---|---|---|
+| 1280×720 (today) | 86 ms | 112 ms | — |
+| 1440×1080 | 96 ms | 131 ms | 16.9 ms |
+| 1920×1440 | 104 ms | 153 ms | 20.3 ms |
+
+1440×1080 chosen (user). 1920×1440 ruled out. In the real pipeline only 720p is
+written (less write cost), plus the warp.
+
+**Found while measuring:** restarting the daemon with a different size while the
+phone's stream survives (orphan grace) leaves the phone streaming the *old* size:
+on reconnect the phone announces `started` and the daemon treats it as
+streaming without sending `start`. Fix in this work: after authentication, when
+the phone reports a surviving stream and a consumer is active, the daemon sends
+its current `start` anyway (the phone already ignores an identical `start`).
 
 ## Approaches considered
 
