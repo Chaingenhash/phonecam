@@ -32,6 +32,7 @@ fn start_msg() -> Msg {
         fps: 30,
         bitrate: 4_000_000,
         udp_port: 5004,
+        camera: None,
     }
 }
 

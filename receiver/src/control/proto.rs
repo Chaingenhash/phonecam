@@ -5,6 +5,47 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 65536;
 
+/// Camera2 `EDGE_MODE` (sharpening) as named in config and on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeMode {
+    Off,
+    Fast,
+    Hq,
+}
+
+/// Camera2 `NOISE_REDUCTION_MODE` as named in config and on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseReduction {
+    Off,
+    Fast,
+    Hq,
+    Minimal,
+}
+
+/// Image-quality overrides: the `[camera]` section of `config.toml` and the
+/// `camera` object of `start`. A field left out means the phone's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_reduction: Option<NoiseReduction>,
+    /// Qualcomm vendor sharpness strength; other phones ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<u8>,
+}
+
+impl CameraSettings {
+    pub const MAX_SHARPNESS: u8 = 6;
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
@@ -53,6 +94,9 @@ pub enum Msg {
         fps: u32,
         bitrate: u32,
         udp_port: u16,
+        /// Omitted when `None`: the phone then uses its own defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera: Option<CameraSettings>,
     },
     Stop,
     Ping {
@@ -153,6 +197,19 @@ mod tests {
                 fps: 30,
                 bitrate: 4_000_000,
                 udp_port: 5004,
+                camera: None,
+            },
+            Msg::Start {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate: 4_000_000,
+                udp_port: 5004,
+                camera: Some(CameraSettings {
+                    edge: Some(EdgeMode::Off),
+                    noise_reduction: Some(NoiseReduction::Fast),
+                    sharpness: Some(0),
+                }),
             },
             Msg::Stop,
             Msg::Ping { pc_us: -5 },
@@ -210,6 +267,56 @@ mod tests {
         let e = read_msg(&mut r).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert_eq!(r, b"{}", "body must not be read");
+    }
+
+    #[test]
+    fn start_without_camera_omits_field() {
+        let m = Msg::Start {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: 4_000_000,
+            udp_port: 5004,
+            camera: None,
+        };
+        let body = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            body,
+            r#"{"t":"start","width":1280,"height":720,"fps":30,"bitrate":4000000,"udp_port":5004}"#
+        );
+    }
+
+    #[test]
+    fn start_camera_wire_format() {
+        let cam = CameraSettings {
+            edge: Some(EdgeMode::Hq),
+            noise_reduction: Some(NoiseReduction::Minimal),
+            sharpness: Some(4),
+        };
+        let m = Msg::Start {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: 4_000_000,
+            udp_port: 5004,
+            camera: Some(cam),
+        };
+        let body = serde_json::to_string(&m).unwrap();
+        assert!(
+            body.ends_with(
+                r#""camera":{"edge":"hq","noise_reduction":"minimal","sharpness":4}}"#
+            ),
+            "{body}"
+        );
+        let partial = CameraSettings {
+            sharpness: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&partial).unwrap(),
+            r#"{"sharpness":2}"#
+        );
+        assert!(CameraSettings::default().is_empty() && !partial.is_empty());
     }
 
     #[test]

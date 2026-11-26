@@ -615,6 +615,7 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
                 fps,
                 bitrate,
                 udp_port,
+                ..
             } if authed => {
                 let p = StreamParams {
                     width,

@@ -82,6 +82,7 @@ fn start_msg() -> Msg {
         fps: 30,
         bitrate: 4_000_000,
         udp_port: 5004,
+        camera: None,
     }
 }
 
@@ -813,6 +814,7 @@ fn daemon_threads_drive_a_fake_phone() {
         fps: 30,
         bitrate: 4_000_000,
         udp_port: port,
+        camera: None,
     };
     assert!(phone.wait_received(s(3), |m| *m == want));
     assert!(wait_until(s(3), || d.status().streaming));

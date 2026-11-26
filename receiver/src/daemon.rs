@@ -572,6 +572,7 @@ impl DaemonCore {
             fps: self.cfg.fps,
             bitrate: self.cfg.bitrate,
             udp_port: self.cfg.udp_port,
+            camera: None,
         }
     }
 
