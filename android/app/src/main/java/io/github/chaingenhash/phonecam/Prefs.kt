@@ -5,6 +5,8 @@ import io.github.chaingenhash.phonecam.control.Hex
 import io.github.chaingenhash.phonecam.control.StoredPairing
 import java.security.SecureRandom
 import java.util.Base64
+import io.github.chaingenhash.phonecam.ready.BootStart
+import io.github.chaingenhash.phonecam.ready.LastBoot
 
 /**
  * App-private preferences: this phone's id and the one PC it is paired with.
@@ -48,8 +50,25 @@ class Prefs(ctx: Context) {
             e.commit()
         }
 
+    /** When and how the app last started at boot (set by [BootReceiver]). */
+    var lastBoot: LastBoot?
+        get() {
+            val at = sp.getLong(KEY_LAST_BOOT_MS, -1L).takeIf { it >= 0 } ?: return null
+            val mode = sp.getString(KEY_LAST_BOOT_MODE, null)
+                ?.let { runCatching { BootStart.valueOf(it) }.getOrNull() } ?: return null
+            return LastBoot(at, mode)
+        }
+        set(b) {
+            val e = sp.edit()
+            if (b == null) e.remove(KEY_LAST_BOOT_MS).remove(KEY_LAST_BOOT_MODE)
+            else e.putLong(KEY_LAST_BOOT_MS, b.atMs).putString(KEY_LAST_BOOT_MODE, b.mode.name)
+            e.apply()
+        }
+
     private companion object {
         val LOCK = Any()
+        const val KEY_LAST_BOOT_MS = "last_boot_ms"
+        const val KEY_LAST_BOOT_MODE = "last_boot_mode"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_PC_ID = "pc_id"
         const val KEY_PC_NAME = "pc_name"
