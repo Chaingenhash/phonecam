@@ -61,6 +61,25 @@ pub struct CameraInfo {
     pub orientation: bool,
 }
 
+impl CameraInfo {
+    /// Whether the geometry is plausible enough to level with. Phones other
+    /// than the tested ones may report nonsense; levelling with it would give
+    /// a NaN homography (a flat frame), so such info means "no orientation".
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(self.hfov_deg > 1.0 && self.hfov_deg < 170.0) {
+            return Err("hfov_deg out of range");
+        }
+        if ![0, 90, 180, 270].contains(&self.sensor_orientation) {
+            return Err("sensor_orientation not 0/90/180/270");
+        }
+        let ok = |v: u32| v > 0 && v.is_multiple_of(2) && v <= 4096;
+        if !ok(self.capture_width) || !ok(self.capture_height) {
+            return Err("capture size not even, positive and <= 4096");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
@@ -187,6 +206,30 @@ pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_info_validate() {
+        let ok = CameraInfo {
+            hfov_deg: 66.0,
+            sensor_orientation: 90,
+            capture_width: 1440,
+            capture_height: 1080,
+            orientation: true,
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        let bad = |f: &dyn Fn(&mut CameraInfo)| {
+            let mut c = ok;
+            f(&mut c);
+            c.validate().unwrap_err()
+        };
+        for h in [0.0, 1.0, 170.0, 180.0, f32::NAN] {
+            assert_eq!(bad(&|c| c.hfov_deg = h), "hfov_deg out of range", "{h}");
+        }
+        assert_eq!(bad(&|c| c.sensor_orientation = 45), "sensor_orientation not 0/90/180/270");
+        assert_eq!(bad(&|c| c.capture_width = 1441), "capture size not even, positive and <= 4096");
+        assert_eq!(bad(&|c| c.capture_height = 0), "capture size not even, positive and <= 4096");
+        assert_eq!(bad(&|c| c.capture_width = 8192), "capture size not even, positive and <= 4096");
+    }
+
     use super::*;
 
     fn s(x: &str) -> String {

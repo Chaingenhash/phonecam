@@ -442,6 +442,15 @@ impl DaemonCore {
             }
             SessionEvent::Started { camera, .. } => {
                 if let Conn::Connected(_) = self.conn {
+                    let camera = camera.map(|mut c| {
+                        if c.orientation {
+                            if let Err(reason) = c.validate() {
+                                warn!("phone camera info rejected ({reason}); horizon lock off");
+                                c.orientation = false;
+                            }
+                        }
+                        c
+                    });
                     self.camera_info = camera;
                     let level = camera.filter(|_| self.cfg.level.enabled);
                     self.level_sent = level.is_some();
