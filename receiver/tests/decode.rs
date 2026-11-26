@@ -9,6 +9,7 @@ fn au(data: Vec<u8>, i: usize) -> AccessUnit {
         data,
         timestamp: i as u32 * 3000,
         is_idr: i == 0,
+        orientation: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn corrupt_au_does_not_panic() {
         data: vec![0, 0, 0, 1, 0x65, 0xde, 0xad, 0xbe, 0xef, 0x11, 0x22],
         timestamp: 0,
         is_idr: true,
+        orientation: None,
     };
     // Either Ok(false) or Err is acceptable; it must not panic or write a frame.
     assert!(!matches!(

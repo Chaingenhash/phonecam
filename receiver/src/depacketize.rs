@@ -18,6 +18,8 @@ pub struct AccessUnit {
     pub data: Vec<u8>,
     pub timestamp: u32,
     pub is_idr: bool,
+    /// Orientation from the first packet of the frame that carried it.
+    pub orientation: Option<[i16; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -34,6 +36,7 @@ struct Frame {
     /// seq -> (marker, payload)
     packets: HashMap<u16, (bool, Vec<u8>)>,
     marker_seq: Option<u16>,
+    orientation: Option<[i16; 4]>,
 }
 
 pub struct Depacketizer {
@@ -148,6 +151,7 @@ impl Depacketizer {
                 timestamp: ts,
                 packets: HashMap::new(),
                 marker_seq: None,
+                orientation: None,
             });
         }
 
@@ -155,6 +159,9 @@ impl Depacketizer {
         frame
             .packets
             .insert(pkt.seq, (pkt.marker, pkt.payload.to_vec()));
+        if frame.orientation.is_none() {
+            frame.orientation = pkt.orientation;
+        }
         if pkt.marker {
             frame.marker_seq = Some(pkt.seq);
         }
@@ -207,6 +214,7 @@ impl Depacketizer {
             data,
             timestamp: ts,
             is_idr,
+            orientation: frame.orientation,
         })
     }
 }
@@ -369,6 +377,41 @@ mod tests {
         assert_eq!(out[0].timestamp, 1000);
         assert!(out[0].is_idr);
         assert_eq!(d.stats().frames_emitted, 1);
+    }
+
+    /// Rewrites a plain RTP packet to carry the orientation extension.
+    fn with_orientation(pkt: &[u8], o: [i16; 4]) -> Vec<u8> {
+        let mut out = pkt[..12].to_vec();
+        out[0] |= 0x10;
+        out.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x03, 0x17]);
+        for v in o {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(&pkt[12..]);
+        out
+    }
+
+    #[test]
+    fn orientation_from_any_packet_of_the_au() {
+        let mut au = nal(0x67, 10);
+        au.extend(nal(0x65, 3000));
+        let mut seq = 0;
+        let mut pkts = packetize(&au, &mut seq, 1000, 1);
+        assert!(pkts.len() >= 3);
+        let o = [100, -200, 300, -400];
+        pkts[1] = with_orientation(&pkts[1], o);
+        let mut d = Depacketizer::new();
+        let out = feed(&mut d, &pkts);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].orientation, Some(o));
+
+        let mut seq = 0;
+        let plain = packetize(&au, &mut seq, 1000, 1);
+        let mut d = Depacketizer::new();
+        let out = feed(&mut d, &plain);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].orientation, None);
     }
 
     #[test]
@@ -634,6 +677,7 @@ mod tests {
                 timestamp: i as u32 + 1,
                 ssrc: 1,
                 payload: &payload,
+                orientation: None,
             };
             assert!(d.push(&p).is_none());
         }
@@ -649,6 +693,7 @@ mod tests {
             timestamp: 1,
             ssrc: 1,
             payload: &[0x65, 1],
+            orientation: None,
         };
         assert!(d.push(&p).is_none());
         assert_eq!(d.stats().packets, 1);
