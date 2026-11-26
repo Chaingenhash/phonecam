@@ -1,0 +1,33 @@
+# Windows receiver — findings (Plan 6)
+
+## Test VM (2026-11-26)
+
+- Windows 11 build 26200 in Omarchy's `dockurr/windows` container
+  (`/var/lib/omarchy/windows/docker-compose.yml`), NAT'd on docker bridge.
+- Added ports: `127.0.0.1:2222:22` (OpenSSH Server in the VM, key auth for the
+  `acer` admin account; SSH sessions run elevated, session 0) and
+  `5006:5006/udp` (RTP from the phone; the Linux daemon keeps 5004).
+- Host→VM clipboard does not work in noVNC; the Samba share `\\host.lan\Data`
+  (host `/var/lib/omarchy/windows/mounts/users/1000/shared`) does, but Windows
+  caches the directory listing: files written on the host after Explorer
+  opened the share stay invisible (directory lease not broken by host-side
+  writes). `\\20.20.20.1\Data` or opening a file by name works.
+- GUI programs must run in the user's desktop session: a scheduled task with
+  `/it /ru acer`, started with `schtasks /run`.
+- ffmpeg (gyan.dev essentials 9.1) at `C:\tools\ffmpeg\bin` for DirectShow
+  captures.
+
+## Virtual camera spike (Task 4)
+
+- `phonecam_vcam.dll` (Rust, windows-rs 0.62, mingw cross build) registers
+  with `regsvr32` (HKLM CLSID) and links only Windows system DLLs.
+- `MFCreateVirtualCamera` (Session lifetime, CurrentUser access) from a
+  process in the desktop session: the camera appears to DirectShow as
+  **"Phone Camera (Windows Virtual Camera)"** — Windows appends the suffix.
+  The install guide must use that name.
+- Frame Server loads the DLL twice at registration (one probe that shuts down
+  at once, one that stays); a capture logs stream start/stop.
+- `ffmpeg -f dshow` captured 60 NV12 frames 1280x720 at 30 fps (sample
+  duration 333333) showing the moving test bar. ffmpeg warned its real-time
+  buffer was full: samples are produced as fast as Frame Server requests them
+  (no pacing in the DLL, same as VCamSample); watch for this with real apps.
