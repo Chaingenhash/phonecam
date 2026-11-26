@@ -134,12 +134,22 @@ pub fn save_config(path: &Path, cfg: &Config) -> anyhow::Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
-/// `~/.config/phonecam`.
+/// `~/.config/phonecam` (Windows: `%APPDATA%\\phonecam`).
+#[cfg(not(windows))]
 pub fn config_dir() -> anyhow::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".config").join("phonecam"))
+}
+
+/// `%APPDATA%\\phonecam`.
+#[cfg(windows)]
+pub fn config_dir() -> anyhow::Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|h| !h.is_empty())
+        .context("APPDATA is not set")?;
+    Ok(PathBuf::from(appdata).join("phonecam"))
 }
 
 /// `~/.config/phonecam/config.toml`.

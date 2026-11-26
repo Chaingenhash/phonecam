@@ -3,27 +3,14 @@
 //! streams from the device.
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use phonecam::cli;
-use phonecam::config::{
-    config_path, load_config, pairing_path, Config, LevelConfig, LevelSettings,
-};
-use phonecam::control::proto::CameraSettings;
+use phonecam::config::{config_path, load_config, pairing_path, Config};
 use phonecam::daemon::{self, DaemonConfig};
+use phonecam::daemon_cfg::{self, check_dimension, Overrides};
 use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
-
-/// Largest frame side accepted on the command line.
-const MAX_DIMENSION: u32 = 4096;
-const DEFAULT_WIDTH: u32 = 1280;
-const DEFAULT_HEIGHT: u32 = 720;
-const DEFAULT_FPS: u32 = 30;
-const DEFAULT_BITRATE: u32 = 4_000_000;
-const DEFAULT_GRACE_S: u64 = 10;
-const DEFAULT_UDP_PORT: u16 = 5004;
-const BITRATE_RANGE: std::ops::RangeInclusive<u32> = 100_000..=50_000_000;
 
 #[derive(Parser)]
 #[command(version, about = "Use a phone as a webcam")]
@@ -82,107 +69,25 @@ fn parse_dimension(s: &str) -> Result<u32, String> {
     check_dimension(v)
 }
 
-fn check_dimension(v: u32) -> Result<u32, String> {
-    if v == 0 || !v.is_multiple_of(2) || v > MAX_DIMENSION {
-        return Err(format!(
-            "must be an even number between 2 and {MAX_DIMENSION}, got {v}"
-        ));
-    }
-    Ok(v)
-}
-
-/// Largest capture side the horizon lock accepts.
-const MAX_CAPTURE: u32 = 4096;
-/// Longest roll smoothing, seconds.
-const MAX_SMOOTH_S: f32 = 5.0;
-
-/// `[level]` over its defaults. Capture sizes are only derived and checked
-/// when levelling is on; unset ones are 1440x1080 whatever the output (the
-/// warp upscales), explicit ones must be even, at least the output size and
-/// at most 4096.
-fn level_settings(l: LevelConfig, width: u32, height: u32) -> anyhow::Result<LevelSettings> {
-    let d = LevelSettings::default();
-    let enabled = l.enabled.unwrap_or(d.enabled);
-    let smooth_s = l.smooth_s.unwrap_or(d.smooth_s);
-    if !(0.0..=MAX_SMOOTH_S).contains(&smooth_s) {
-        anyhow::bail!(
-            "config level.smooth_s: must be between 0 and {MAX_SMOOTH_S}, got {smooth_s}"
-        );
-    }
-    if !enabled {
-        return Ok(LevelSettings {
-            enabled,
-            smooth_s,
-            capture_width: l.capture_width.unwrap_or(d.capture_width),
-            capture_height: l.capture_height.unwrap_or(d.capture_height),
-        });
-    }
-    // Unset sizes default to 1440x1080 whatever the output: it is the largest
-    // 4:3 the phone's H.264 level 4 takes, and the warp upscales it.
-    let s = LevelSettings {
-        enabled,
-        smooth_s,
-        capture_width: l.capture_width.unwrap_or(d.capture_width),
-        capture_height: l.capture_height.unwrap_or(d.capture_height),
-    };
-    for (key, set, v, out) in [
-        ("capture_width", l.capture_width, s.capture_width, width),
-        ("capture_height", l.capture_height, s.capture_height, height),
-    ] {
-        if set.is_some() && (v % 2 != 0 || v > MAX_CAPTURE || v < out) {
-            anyhow::bail!(
-                "config level.{key}: must be even, at least the output size ({out}) and at most {MAX_CAPTURE}, got {v}"
-            );
-        }
-    }
-    Ok(s)
-}
-
 /// Command line over config file over defaults.
 fn daemon_config(
     args: &Args,
     config: &Config,
     pairing_path: &Path,
 ) -> anyhow::Result<DaemonConfig> {
-    let dim = |cli: Option<u32>, file: Option<u32>, key: &str, default: u32| match cli {
-        Some(v) => Ok(v),
-        None => file
-            .map(|v| check_dimension(v).map_err(|e| anyhow::anyhow!("config {key}: {e}")))
-            .unwrap_or(Ok(default)),
-    };
-    let bitrate = config.bitrate.unwrap_or(DEFAULT_BITRATE);
-    if !BITRATE_RANGE.contains(&bitrate) {
-        anyhow::bail!(
-            "config bitrate: must be between {} and {} bps, got {bitrate}",
-            BITRATE_RANGE.start(),
-            BITRATE_RANGE.end()
-        );
-    }
-    if let Some(v) = config.camera.and_then(|c| c.sharpness) {
-        if v > CameraSettings::MAX_SHARPNESS {
-            anyhow::bail!(
-                "config camera.sharpness: must be 0..={}, got {v}",
-                CameraSettings::MAX_SHARPNESS
-            );
+    daemon_cfg::daemon_config(&args.overrides(), config, pairing_path)
+}
+
+impl Args {
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            port: self.port,
+            width: self.width,
+            height: self.height,
+            bind: self.bind,
+            watch_usage: self.watch_usage,
         }
     }
-    let width = dim(args.width, config.width, "width", DEFAULT_WIDTH)?;
-    let height = dim(args.height, config.height, "height", DEFAULT_HEIGHT)?;
-    let level = level_settings(config.level.unwrap_or_default(), width, height)?;
-    Ok(DaemonConfig {
-        width,
-        height,
-        fps: DEFAULT_FPS,
-        bitrate,
-        udp_port: args.port.or(config.udp_port).unwrap_or(DEFAULT_UDP_PORT),
-        camera: config.camera.filter(|c| !c.is_empty()),
-        level,
-        grace: Duration::from_secs(config.grace_s.unwrap_or(DEFAULT_GRACE_S)),
-        phone_override: config.phone_addr()?,
-        pairing_path: pairing_path.to_path_buf(),
-        bind: args.bind,
-        log_usage: args.watch_usage,
-    })
 }
 
 /// A request whose only good answer is `Ok`.
@@ -243,6 +148,9 @@ pub fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phonecam::config::{LevelConfig, LevelSettings};
+    use phonecam::control::proto::CameraSettings;
+    use std::time::Duration;
 
     #[test]
     fn dimensions_are_validated() {

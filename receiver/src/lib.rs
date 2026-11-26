@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod daemon_cfg;
 pub mod decode;
 pub mod depacketize;
 pub mod discovery;
