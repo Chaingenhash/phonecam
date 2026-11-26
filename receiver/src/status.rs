@@ -84,6 +84,10 @@ pub struct StatusSnapshot {
     pub phone_kbps: Option<u32>,
     pub phone_dropped_aus: Option<u64>,
     pub battery_c: Option<f32>,
+    /// The daemon's usage watcher died: consumers are unknown and on-demand
+    /// start/stop is off until the daemon restarts.
+    #[serde(default)]
+    pub usage_watch_lost: bool,
 }
 
 fn my_uid() -> u32 {

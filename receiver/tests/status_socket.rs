@@ -42,6 +42,7 @@ fn snapshot() -> StatusSnapshot {
         phone_kbps: Some(4012),
         phone_dropped_aus: Some(0),
         battery_c: Some(31.0),
+        usage_watch_lost: false,
     }
 }
 
@@ -551,4 +552,19 @@ fn client_leaving_mid_pairing_aborts_it() {
         )
     }));
     d.shutdown();
+}
+
+#[test]
+fn cli_status_says_when_consumers_are_unknown() {
+    let s = StatusSnapshot {
+        usage_watch_lost: true,
+        ..snapshot()
+    };
+    let text = cli::format_status(&s);
+    assert_eq!(text.lines().count(), 5, "{text}");
+    let consumer = text.lines().nth(1).unwrap();
+    assert!(
+        consumer.contains("unknown (usage events unavailable"),
+        "{consumer}"
+    );
 }

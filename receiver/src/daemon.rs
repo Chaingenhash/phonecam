@@ -111,6 +111,9 @@ pub struct VideoReport {
 pub enum DaemonInput {
     /// Number of consumers streaming from the device.
     Usage(u32),
+    /// The usage watcher stopped (with why): consumers are unknown from now
+    /// on, so on-demand start/stop no longer works. Shown by `phonecam status`.
+    UsageWatchLost(String),
     Endpoint(PhoneEndpoint),
     Session(SessionEvent),
     Status(StatusRequest, mpsc::Sender<StatusReply>),
@@ -176,6 +179,8 @@ pub struct DaemonCore {
     phone_stats: Option<PhoneStats>,
     video: Option<VideoReport>,
     loss_pct: f64,
+    /// The usage watcher died: consumers are unknown, on-demand is off.
+    usage_watch_lost: bool,
     /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
     base: (Instant, i64),
     now: Instant,
@@ -218,6 +223,7 @@ impl DaemonCore {
             phone_stats: None,
             video: None,
             loss_pct: 0.0,
+            usage_watch_lost: false,
             base: (base, base_us),
             now: base,
         }
@@ -232,6 +238,7 @@ impl DaemonCore {
         let mut acts = Vec::new();
         match input {
             DaemonInput::Usage(n) => self.od.on_usage(n, now),
+            DaemonInput::UsageWatchLost(_) => self.usage_watch_lost = true,
             DaemonInput::Endpoint(ep) => {
                 self.phones.insert(ep.phone_id.clone(), ep);
             }
@@ -541,6 +548,7 @@ impl DaemonCore {
             phone_kbps: ps.map(|s| s.kbps),
             phone_dropped_aus: ps.map(|s| s.dropped_aus),
             battery_c: ps.map(|s| s.battery_c),
+            usage_watch_lost: self.usage_watch_lost,
         })
     }
 
@@ -1465,6 +1473,7 @@ pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
         });
         if let Err(e) = r {
             warn!("consumer watch stopped, on-demand start/stop disabled: {e:#}");
+            input.send(DaemonInput::UsageWatchLost(format!("{e:#}")));
         }
     })?;
     handle.wait()

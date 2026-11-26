@@ -780,3 +780,11 @@ fn wait_returns_when_the_video_thread_fails() {
     let r = rx.recv_timeout(s(5)).expect("wait() did not return");
     assert!(format!("{:#}", r.unwrap_err()).contains("device gone"));
 }
+
+#[test]
+fn a_dead_usage_watcher_shows_in_status() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    assert!(!status(&c).usage_watch_lost);
+    c.handle(DaemonInput::UsageWatchLost("ENODEV".into()), t0 + s(1));
+    assert!(status(&c).usage_watch_lost);
+}

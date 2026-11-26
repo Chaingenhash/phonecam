@@ -44,6 +44,10 @@ pub fn format_status(s: &StatusSnapshot) -> String {
         "not paired  (run `phonecam pair`)".to_string()
     };
     let consumer = match (s.consumer_active, s.streaming) {
+        _ if s.usage_watch_lost => {
+            "unknown (usage events unavailable; on-demand start/stop is off — restart the daemon)"
+                .to_string()
+        }
         (true, true) => format!("active — streaming {}", s.resolution),
         (true, false) => "active — not streaming".to_string(),
         (false, true) => format!("none — still streaming {} (grace period)", s.resolution),
