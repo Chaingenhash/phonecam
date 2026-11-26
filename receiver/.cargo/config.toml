@@ -1,0 +1,5 @@
+# Windows cross build (packaging/windows/build.sh): static C/C++ runtime, so
+# phonecam.exe and phonecam_vcam.dll need no mingw DLLs.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-args=-static -static-libgcc -static-libstdc++"]

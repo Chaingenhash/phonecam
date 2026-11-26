@@ -16,6 +16,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -81,19 +82,45 @@ pub fn new_pc_id() -> String {
 
 /// This machine's hostname (sent as `pc_name`); `"pc"` if it cannot be read.
 pub fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for `len` bytes; gethostname writes at most that.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return "pc".into();
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    let name = raw_hostname().unwrap_or_default().trim().to_string();
     if name.is_empty() {
         "pc".into()
     } else {
         name
     }
+}
+
+#[cfg(unix)]
+fn raw_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for `len` bytes; gethostname writes at most that.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+#[cfg(windows)]
+fn raw_hostname() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is writable for `len` UTF-16 units; `len` is updated to the
+    // number written (without the terminator).
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// Load the pairing; a missing file is `None`.
@@ -120,10 +147,12 @@ pub fn save_pairing(path: &Path, p: &Pairing) -> anyhow::Result<()> {
         .with_context(|| format!("{} has no file name", path.display()))?
         .to_string_lossy()
         .into_owned();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
+    let mut db = DirBuilder::new();
+    db.recursive(true);
+    // Windows: %APPDATA% is private to the user already.
+    #[cfg(unix)]
+    db.mode(0o700);
+    db.create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(
         ".{file_name}.tmp-{}-{:08x}",
@@ -131,19 +160,23 @@ pub fn save_pairing(path: &Path, p: &Pairing) -> anyhow::Result<()> {
         rand::random::<u32>()
     ));
     let write = || -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
         // The umask can only clear bits; make it exactly 0600 regardless.
+        #[cfg(unix)]
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
         let mut body = serde_json::to_vec_pretty(p).map_err(io::Error::other)?;
         body.push(b'\n');
         f.write_all(&body)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
-        fs::File::open(&dir)?.sync_all()
+        // Directories cannot be opened as files on Windows.
+        #[cfg(unix)]
+        fs::File::open(&dir)?.sync_all()?;
+        Ok(())
     };
     write().map_err(|e| {
         let _ = fs::remove_file(&tmp);

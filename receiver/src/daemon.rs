@@ -27,7 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,8 +50,12 @@ use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
 use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats, LEVEL_NO_ORIENTATION, LEVEL_ON};
-use crate::sink::{watch_client_usage, FrameSink, LoopbackSink};
-use crate::status::{self, StatusReply, StatusRequest, StatusServer, StatusSnapshot};
+use crate::sink::FrameSink;
+#[cfg(target_os = "linux")]
+use crate::sink::{watch_client_usage, LoopbackSink};
+#[cfg(target_os = "linux")]
+use crate::status::StatusServer;
+use crate::status::{self, StatusReply, StatusRequest, StatusSnapshot};
 
 /// Wait before reconnect attempt n (1-based); the last value is the cap.
 pub const BACKOFF: [Duration; 4] = [
@@ -67,7 +71,7 @@ pub const ORPHAN_WINDOW: Duration = Duration::from_secs(10);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 /// About 0.5 s of a 1080p stream at 8 Mbit/s: enough to ride out a scheduling
 /// hiccup, small enough that a backlog is dropped rather than shown late.
-const RCVBUF_BYTES: libc::c_int = 512 * 1024;
+const RCVBUF_BYTES: usize = 512 * 1024;
 /// Control-thread input queue. Frame times are ~30/s; when the queue is full
 /// the video thread drops them rather than wait.
 const INPUT_QUEUE: usize = 1024;
@@ -810,6 +814,7 @@ impl DaemonSender {
             .unwrap_or_else(|_| error("the daemon did not answer"))
     }
 
+    #[cfg(target_os = "linux")]
     /// `pair` over the status socket: `show_code` goes to the client as an
     /// interim reply, then this waits for the final one (`paired` / `error`).
     /// The pairing is cancelled if the client leaves meanwhile.
@@ -852,6 +857,7 @@ impl DaemonSender {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Serve the status socket at `path`, answering from the daemon behind `input`.
 pub fn serve_status(path: &Path, input: DaemonSender) -> anyhow::Result<StatusServer> {
     status::serve(path, move |req, conn| match req {
@@ -958,44 +964,12 @@ fn is_benign_recv_error(kind: io::ErrorKind) -> bool {
     )
 }
 
-fn rcvbuf(sock: &UdpSocket) -> io::Result<libc::c_int> {
-    let mut v: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: the fd is valid for the lifetime of `sock`; `v` and `len` are
-    // live and `len` holds the size of `v`.
-    let rc = unsafe {
-        libc::getsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &mut v as *mut libc::c_int as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(v)
-    }
+fn rcvbuf(sock: &UdpSocket) -> io::Result<usize> {
+    socket2::SockRef::from(sock).recv_buffer_size()
 }
 
-fn set_rcvbuf(sock: &UdpSocket, bytes: libc::c_int) -> io::Result<()> {
-    // SAFETY: the fd is valid for the lifetime of `sock`; the option value is a
-    // live c_int and the length passed matches its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &bytes as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+fn set_rcvbuf(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
+    socket2::SockRef::from(sock).set_recv_buffer_size(bytes)
 }
 
 fn bind_udp(bind: IpAddr, port: u16) -> anyhow::Result<UdpSocket> {
@@ -1663,6 +1637,7 @@ pub fn load_pairing_or_unpaired(path: &Path) -> Option<Pairing> {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The `phonecam daemon` entry point: write to the v4l2loopback `device`,
 /// watch its consumers, serve the status socket, and run until the device or
 /// socket fails.

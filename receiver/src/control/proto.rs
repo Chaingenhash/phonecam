@@ -224,10 +224,22 @@ mod tests {
         for h in [0.0, 1.0, 170.0, 180.0, f32::NAN] {
             assert_eq!(bad(&|c| c.hfov_deg = h), "hfov_deg out of range", "{h}");
         }
-        assert_eq!(bad(&|c| c.sensor_orientation = 45), "sensor_orientation not 0/90/180/270");
-        assert_eq!(bad(&|c| c.capture_width = 1441), "capture size not even, positive and <= 4096");
-        assert_eq!(bad(&|c| c.capture_height = 0), "capture size not even, positive and <= 4096");
-        assert_eq!(bad(&|c| c.capture_width = 8192), "capture size not even, positive and <= 4096");
+        assert_eq!(
+            bad(&|c| c.sensor_orientation = 45),
+            "sensor_orientation not 0/90/180/270"
+        );
+        assert_eq!(
+            bad(&|c| c.capture_width = 1441),
+            "capture size not even, positive and <= 4096"
+        );
+        assert_eq!(
+            bad(&|c| c.capture_height = 0),
+            "capture size not even, positive and <= 4096"
+        );
+        assert_eq!(
+            bad(&|c| c.capture_width = 8192),
+            "capture size not even, positive and <= 4096"
+        );
     }
 
     use super::*;
@@ -388,9 +400,7 @@ mod tests {
         };
         let body = serde_json::to_string(&m).unwrap();
         assert!(
-            body.ends_with(
-                r#""camera":{"edge":"hq","noise_reduction":"minimal","sharpness":4}}"#
-            ),
+            body.ends_with(r#""camera":{"edge":"hq","noise_reduction":"minimal","sharpness":4}}"#),
             "{body}"
         );
         let partial = CameraSettings {

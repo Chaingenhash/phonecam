@@ -7,3 +7,4 @@
 # Release signing keys never go into the repo
 *.jks
 *.keystore
+/dist/

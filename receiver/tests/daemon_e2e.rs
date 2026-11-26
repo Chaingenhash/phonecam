@@ -1172,14 +1172,25 @@ fn start_plain_when_level_disabled() {
 #[test]
 fn invalid_camera_info_is_no_orientation() {
     for bad in [
-        CameraInfo { hfov_deg: 0.0, ..camera_info(true) },
-        CameraInfo { hfov_deg: f32::NAN, ..camera_info(true) },
-        CameraInfo { sensor_orientation: 45, ..camera_info(true) },
+        CameraInfo {
+            hfov_deg: 0.0,
+            ..camera_info(true)
+        },
+        CameraInfo {
+            hfov_deg: f32::NAN,
+            ..camera_info(true)
+        },
+        CameraInfo {
+            sensor_orientation: 45,
+            ..camera_info(true)
+        },
     ] {
         let (mut c, t0) = core_with(level_cfg(true));
         c.handle(DaemonInput::Usage(1), t0 + s(1));
         let acts = c.handle(started_with(1, Some(bad)), t0 + s(1));
-        let levelling = acts.iter().any(|a| matches!(a, Action::Level(Some(ci)) if ci.orientation));
+        let levelling = acts
+            .iter()
+            .any(|a| matches!(a, Action::Level(Some(ci)) if ci.orientation));
         assert!(!levelling, "{acts:?}");
         assert_eq!(status(&c).level.unwrap().state, "no_orientation");
     }

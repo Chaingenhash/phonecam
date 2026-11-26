@@ -7,6 +7,7 @@
 //! phone = "192.168.1.83"   # skip mDNS; "ip" or "ip:port"
 //! control_port = 5005   # port used with a bare `phone = "ip"`
 //! bitrate = 4000000     # bps asked of the phone's encoder
+//! udp_port = 5004       # UDP port the stream arrives on
 //!
 //! [camera]              # image quality; each key optional (phone default)
 //! edge = "hq"           # off | fast | hq
@@ -25,25 +26,36 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::control::proto::CameraSettings;
 
 /// The phone's control port (TCP).
 pub const DEFAULT_CONTROL_PORT: u16 = 5005;
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 /// Unknown keys and sections are errors, so a typo never silently drops a setting.
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<u32>,
+    /// UDP port the stream arrives on (the `--port` flag overrides it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
     /// Unknown keys inside `[camera]` are errors (typos would otherwise be silent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<LevelConfig>,
 }
 
@@ -67,12 +79,16 @@ impl Config {
 }
 
 /// The `[level]` section: horizon lock. Unknown keys are errors.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LevelConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smooth_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_height: Option<u32>,
 }
 
@@ -105,6 +121,17 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Write the config to `path` (creating its directory): written to a
+/// temporary file first, then renamed over the old one.
+pub fn save_config(path: &Path, cfg: &Config) -> anyhow::Result<()> {
+    let text = toml::to_string(cfg).context("serialising the config")?;
+    let dir = path.parent().context("config path has no directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// `~/.config/phonecam`.
@@ -223,10 +250,7 @@ mod tests {
 
     #[test]
     fn config_unknown_top_level_key_is_an_error() {
-        for bad in [
-            "[Camera]\nedge = \"off\"\n",
-            "bitrat = 8000000\n",
-        ] {
+        for bad in ["[Camera]\nedge = \"off\"\n", "bitrat = 8000000\n"] {
             let p = tmp("toptypo").join("config.toml");
             std::fs::write(&p, bad).unwrap();
             assert!(load_config(&p).is_err(), "{bad}");
@@ -279,5 +303,31 @@ mod tests {
             ..Default::default()
         };
         assert!(c.phone_addr().is_err());
+    }
+
+    #[test]
+    fn udp_port_parses_and_roundtrips() {
+        let c: Config = toml::from_str("udp_port = 5006").unwrap();
+        assert_eq!(c.udp_port, Some(5006));
+        let cfg = Config {
+            width: Some(1920),
+            height: Some(1080),
+            bitrate: Some(8_000_000),
+            phone: Some("192.168.1.83".into()),
+            udp_port: Some(5006),
+            level: Some(LevelConfig {
+                enabled: Some(false),
+                smooth_s: Some(2.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let path = tmp("save").join("sub").join("config.toml");
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path).unwrap(), cfg);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for unset in ["grace_s", "control_port", "camera", "capture_width"] {
+            assert!(!text.contains(unset), "{unset} written: {text}");
+        }
     }
 }

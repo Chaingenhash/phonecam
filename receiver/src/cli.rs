@@ -1,13 +1,20 @@
 //! The client commands' text: `phonecam status` formatting and the
 //! `phonecam pair` dialogue (both talk to the daemon over the status socket).
 
+#[cfg(unix)]
 use std::io::Write;
 
+#[cfg(unix)]
 use anyhow::{bail, Context};
 
-use crate::status::{
-    StatusClient, StatusReply, StatusRequest, StatusSnapshot, PAIR_RESULT_TIMEOUT,
-};
+use crate::status::StatusSnapshot;
+#[cfg(unix)]
+use crate::status::{StatusClient, StatusReply, StatusRequest, PAIR_RESULT_TIMEOUT};
+
+#[cfg(not(windows))]
+const UNPAIRED_HINT: &str = "not paired  (run `phonecam pair`)";
+#[cfg(windows)]
+const UNPAIRED_HINT: &str = "not paired  (tray icon menu: Pair phone)";
 
 /// Longest phone name printed.
 const MAX_NAME_CHARS: usize = 64;
@@ -41,7 +48,7 @@ pub fn format_status(s: &StatusSnapshot) -> String {
             .unwrap_or_default();
         format!("{name}{ip}  paired, {}{rtt}", s.connection)
     } else {
-        "not paired  (run `phonecam pair`)".to_string()
+        UNPAIRED_HINT.to_string()
     };
     let consumer = match (s.consumer_active, s.streaming) {
         _ if s.usage_watch_lost => {
@@ -97,6 +104,7 @@ pub fn format_status(s: &StatusSnapshot) -> String {
     )
 }
 
+#[cfg(unix)]
 /// The `phonecam pair` dialogue: ask the daemon to pair, print the code for
 /// the user to type on the phone, then wait for the phone to confirm. Several
 /// phones on the network → list them on `out` and fail asking for `--phone`.

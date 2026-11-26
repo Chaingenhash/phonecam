@@ -6,6 +6,7 @@ const SYNC_WINDOW_US: i64 = 60_000_000;
 const STATS_WINDOW_US: i64 = 10_000_000;
 
 /// PC monotonic clock (`CLOCK_MONOTONIC`) in microseconds.
+#[cfg(unix)]
 pub fn mono_us() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -14,6 +15,16 @@ pub fn mono_us() -> i64 {
     // SAFETY: `ts` is a valid, writable timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000
+}
+
+/// PC monotonic clock in microseconds since the first call in this process.
+#[cfg(not(unix))]
+pub fn mono_us() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as i64
 }
 
 #[derive(Default)]

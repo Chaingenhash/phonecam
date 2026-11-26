@@ -6,6 +6,11 @@
 //! the bars reversed, and the status text in a small built-in bitmap font.
 //! Colours are BT.601 limited range. Rendering is deterministic.
 
+/// Windows wording of the banners that point at a command (no terminal there).
+pub const WIN_UNPAIRED: &str = "Not paired - tray icon menu: Pair phone";
+pub const WIN_REJECTED: &str = "Phone rejected this PC - tray icon menu: Pair phone";
+pub const WIN_PHONE_ERROR: &str = "Phone camera error - tray icon menu: Status";
+
 /// What the placeholder says. The daemon core picks one from its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Banner {
@@ -40,6 +45,9 @@ impl Banner {
     pub fn text(self) -> &'static str {
         match self {
             Banner::NoSignal => "NO SIGNAL",
+            Banner::Unpaired if cfg!(windows) => WIN_UNPAIRED,
+            Banner::Rejected if cfg!(windows) => WIN_REJECTED,
+            Banner::PhoneError if cfg!(windows) => WIN_PHONE_ERROR,
             Banner::Unpaired => "Phone camera not paired - run: phonecam pair",
             Banner::Connecting => "Connecting to phone...",
             Banner::Lost => "Phone connection lost - reconnecting...",
@@ -326,6 +334,7 @@ mod tests {
         let texts: Vec<&str> = Banner::ALL.iter().map(|b| b.text()).collect();
         assert_eq!(texts[0], "NO SIGNAL");
         assert_eq!(Banner::Connecting.text(), "Connecting to phone...");
+        #[cfg(not(windows))]
         assert_eq!(
             Banner::Unpaired.text(),
             "Phone camera not paired - run: phonecam pair"
@@ -335,13 +344,21 @@ mod tests {
             "Phone connection lost - reconnecting..."
         );
         assert_eq!(Banner::Starting.text(), "Starting phone camera...");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                Banner::Rejected.text(),
+                "Phone rejected this PC - run: phonecam pair"
+            );
+            assert_eq!(
+                Banner::PhoneError.text(),
+                "Phone camera error - see phonecam status"
+            );
+        }
+        #[cfg(windows)]
         assert_eq!(
-            Banner::Rejected.text(),
-            "Phone rejected this PC - run: phonecam pair"
-        );
-        assert_eq!(
-            Banner::PhoneError.text(),
-            "Phone camera error - see phonecam status"
+            [Banner::Unpaired, Banner::Rejected, Banner::PhoneError].map(Banner::text),
+            [WIN_UNPAIRED, WIN_REJECTED, WIN_PHONE_ERROR]
         );
         for (i, b) in Banner::ALL.iter().enumerate() {
             assert_eq!(b.index(), i);
@@ -471,6 +488,28 @@ mod tests {
         for (w, h) in [(2, 2), (16, 8), (64, 48)] {
             let f = card_yuyv(w, h, Banner::Lost.text());
             assert_eq!(f.len(), w * h * 2);
+        }
+    }
+
+    #[test]
+    fn windows_banner_texts_have_glyphs() {
+        assert_eq!(WIN_UNPAIRED, "Not paired - tray icon menu: Pair phone");
+        assert_eq!(
+            WIN_REJECTED,
+            "Phone rejected this PC - tray icon menu: Pair phone"
+        );
+        assert_eq!(
+            WIN_PHONE_ERROR,
+            "Phone camera error - tray icon menu: Status"
+        );
+        for t in [WIN_UNPAIRED, WIN_REJECTED, WIN_PHONE_ERROR] {
+            assert!(t.is_ascii());
+            for c in t.chars() {
+                assert!(glyph(c).is_some(), "no glyph for {c:?} in {t:?}");
+            }
+            let f = card_yuyv(W, H, t);
+            let (_, _, left, right) = text_box(&f, W, H).expect("text drawn");
+            assert!(left > 0 && right < W - 1, "{t:?}: {left}..{right}");
         }
     }
 }
