@@ -171,6 +171,11 @@ The user picked A.
 
 ### Transport selection (WiFi / USB)
 
+> **Parked 2026-11-26 (Plan 4).** The user rarely connects the phone by USB, so it is
+> low value; WiFi already gives 0 % loss and p50 ~95 ms (Plan 3 findings).
+> Revisit if WiFi becomes unreliable. Cheapest option then: USB tethering, so
+> the existing UDP path runs unchanged.
+
 - Same protocol on both: TCP control + RTP video. Over USB the daemon uses
   `adb forward` / `adb reverse` (adb is installed at
   `~/Android/Sdk/platform-tools/adb`). adb has no UDP forwarding, so over USB
