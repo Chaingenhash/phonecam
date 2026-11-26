@@ -57,7 +57,7 @@ pub fn format_status(s: &StatusSnapshot) -> String {
         Some((p50, p95, max)) => {
             format!("p50 {p50:.0} ms  p95 {p95:.0} ms  max {max:.0} ms   (capture → device)")
         }
-        None => "-  (no frames in the last 10 s)".to_string(),
+        None => "-  (no measured frames in the last 10 s)".to_string(),
     };
     let network = format!(
         "loss {:.1}%  frames dropped {}  phone send-queue drops {}",

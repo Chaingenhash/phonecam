@@ -72,6 +72,11 @@ const INPUT_QUEUE: usize = 1024;
 /// Control-thread wake-up interval when no input arrives (timers).
 const TICK: Duration = Duration::from_millis(100);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// A capture-to-write latency outside `0..=MAX_LATENCY_US` means the phone's
+/// pongs and RTP timestamps are on different clocks: the sample is dropped.
+pub const MAX_LATENCY_US: i64 = 10_000_000;
+/// Minimum spacing of the "latency sample out of range" warning.
+const LATENCY_WARN_EVERY: Duration = Duration::from_secs(60);
 /// Pair: connect + the 5 s pre-code exchange, until `show_code` (or an error).
 const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// A pairing waiting for the phone's confirmation is dropped after this (the
@@ -181,6 +186,8 @@ pub struct DaemonCore {
     loss_pct: f64,
     /// The usage watcher died: consumers are unknown, on-demand is off.
     usage_watch_lost: bool,
+    /// When "latency sample out of range" was last logged.
+    latency_warned: Option<Instant>,
     /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
     base: (Instant, i64),
     now: Instant,
@@ -224,6 +231,7 @@ impl DaemonCore {
             video: None,
             loss_pct: 0.0,
             usage_watch_lost: false,
+            latency_warned: None,
             base: (base, base_us),
             now: base,
         }
@@ -388,6 +396,10 @@ impl DaemonCore {
                     self.od.on_phone_started();
                     self.od.arm_idle_stop(now);
                     self.streaming = true;
+                    // The phone settles its pong clock with `started` (the
+                    // clock of the encoder's timestamps): earlier pongs may
+                    // be on another clock.
+                    self.clock = ClockSync::new();
                     self.rtp.reset();
                     self.rtp_anchored = false;
                     acts.push(Action::ResetRtpClock);
@@ -439,7 +451,21 @@ impl DaemonCore {
             self.rtp_anchored = true;
         }
         let capture_phone = self.rtp.capture_us(rtp_ts);
-        self.latency.record(pc_us, pc_us - (capture_phone - offset));
+        let latency = pc_us - (capture_phone - offset);
+        if !(0..=MAX_LATENCY_US).contains(&latency) {
+            let due = self
+                .latency_warned
+                .is_none_or(|t| self.now.saturating_duration_since(t) >= LATENCY_WARN_EVERY);
+            if due {
+                self.latency_warned = Some(self.now);
+                warn!(
+                    "latency sample out of range ({} ms) — clock domains disagree",
+                    latency / 1000
+                );
+            }
+            return;
+        }
+        self.latency.record(pc_us, latency);
     }
 
     fn on_video(&mut self, r: VideoReport) {

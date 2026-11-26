@@ -405,6 +405,7 @@ fn latency_reported_in_status() {
     let (mut c, t0) = connected("192.168.1.83:5005");
     // Phone clock = PC clock + 5 s.
     const OFF: i64 = 5_000_000;
+    c.handle(started(9), t0);
     c.handle(
         session(SessionEvent::Pong {
             pc_send_us: BASE_US + 10_000,
@@ -413,7 +414,6 @@ fn latency_reported_in_status() {
         }),
         t0,
     );
-    c.handle(started(9), t0);
     // 30 frames, each written 80 ms after capture.
     for i in 0..30i64 {
         let pc_us = BASE_US + 100_000 + i * 33_333;
@@ -431,6 +431,65 @@ fn latency_reported_in_status() {
     // The window is 10 s.
     c.tick(t0 + s(12));
     assert_eq!(status(&c).latency_ms, None);
+}
+
+/// Pong (rtt 4 ms) putting the phone clock at PC + `off`.
+fn pong(off: i64) -> DaemonInput {
+    session(SessionEvent::Pong {
+        pc_send_us: BASE_US + 10_000,
+        pc_recv_us: BASE_US + 14_000,
+        phone_us: BASE_US + 12_000 + off,
+    })
+}
+
+/// 30 frames written `lat_us` after capture, on a phone clock at PC + `off`.
+fn frames(c: &mut DaemonCore, t: Instant, off: i64, lat_us: i64) {
+    for i in 0..30i64 {
+        let pc_us = BASE_US + 100_000 + i * 33_333;
+        let rtp_ts = ((pc_us - lat_us + off) * 90 / 1000) as u32;
+        c.handle(DaemonInput::Frame { pc_us, rtp_ts }, t);
+    }
+}
+
+#[test]
+fn latency_out_of_range_is_dropped() {
+    // The phone's pongs and RTP timestamps on different clocks (2.2 h of deep
+    // sleep apart): the computed latency is absurd, so no samples are kept.
+    const SLEEP: i64 = 7_978_485_000;
+    for lat in [-SLEEP, -1_000, 10_000_001, SLEEP] {
+        let (mut c, t0) = connected("192.168.1.83:5005");
+        c.handle(started(9), t0);
+        c.handle(pong(5_000_000), t0);
+        frames(&mut c, t0 + ms(100), 5_000_000, lat);
+        c.tick(t0 + s(1));
+        assert_eq!(status(&c).latency_ms, None, "latency {lat} us");
+        assert!(c.log_suffix().contains("latency_ms(p50/p95/max)=-"));
+    }
+    // The bounds themselves are kept.
+    for lat in [0, 10_000_000] {
+        let (mut c, t0) = connected("192.168.1.83:5005");
+        c.handle(started(9), t0);
+        c.handle(pong(0), t0);
+        frames(&mut c, t0 + ms(100), 0, lat);
+        assert!(status(&c).latency_ms.is_some(), "latency {lat} us");
+    }
+}
+
+#[test]
+fn pongs_before_started_are_not_used() {
+    // The phone settles its clock domain at `started`: earlier pongs may be on
+    // another clock, so the offset starts over.
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    c.handle(pong(-7_978_485_000), t0);
+    assert_eq!(status(&c).rtt_ms, Some(4.0));
+    c.handle(started(9), t0);
+    assert_eq!(status(&c).rtt_ms, None);
+    frames(&mut c, t0 + ms(100), 5_000_000, 80_000);
+    assert_eq!(status(&c).latency_ms, None, "no offset yet");
+    c.handle(pong(5_000_000), t0 + ms(200));
+    frames(&mut c, t0 + ms(300), 5_000_000, 80_000);
+    let (p50, _, _) = status(&c).latency_ms.expect("latency");
+    assert!((p50 - 80.0).abs() < 0.1, "{p50}");
 }
 
 #[test]
