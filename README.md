@@ -101,7 +101,7 @@ sharpness = 4           # 0..6, Qualcomm phones only (ignored elsewhere) [4]
 
 [level]                 # horizon lock: keeps the picture level when the phone tilts
 enabled = true          # false = today's plain stream, no orientation asked of the phone
-smooth_s = 0.25         # roll smoothing in seconds, 0..5
+smooth_s = 1.0          # roll smoothing in seconds, 0..5
 capture_width = 1440    # the phone captures this larger size and the daemon crops
 capture_height = 1080   # the output to `width` x `height`; even, >= output, <= 4096
 ```

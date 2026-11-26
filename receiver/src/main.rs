@@ -380,7 +380,7 @@ mod tests {
             c.level,
             LevelSettings {
                 enabled: true,
-                smooth_s: 0.25,
+                smooth_s: 1.0,
                 capture_width: 1440,
                 capture_height: 1080
             }

@@ -15,7 +15,7 @@
 //!
 //! [level]               # horizon lock; each key optional
 //! enabled = true
-//! smooth_s = 0.25       # 0..=5 seconds of roll smoothing
+//! smooth_s = 1.0        # 0..=5 seconds of roll smoothing
 //! capture_width = 1440  # even, >= width, <= 4096
 //! capture_height = 1080
 //! ```
@@ -90,7 +90,7 @@ impl Default for LevelSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            smooth_s: 0.25,
+            smooth_s: 1.0,
             capture_width: 1440,
             capture_height: 1080,
         }

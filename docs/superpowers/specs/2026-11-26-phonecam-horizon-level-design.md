@@ -126,7 +126,7 @@ its current `start` anyway (the phone already ignores an identical `start`).
     from `sensor_orientation` (back camera).
   - Actual camera rotation R_a from the quaternion.
   - **Smoothed rotation R_s:** causal low-pass on the orientation (slerp toward
-    the new sample with factor from `smooth_s`, default 0.25 s).
+    the new sample with factor from `smooth_s`, default 0.25 s (changed to 1.0 after hardware A/B, see findings).
   - **Target rotation R_t:** R_s with its roll about the optical axis replaced so
     world-up projects to image-up (horizon level). When the optical axis is within
     15° of vertical (phone flat), roll is undefined → keep the last target roll.
@@ -146,7 +146,7 @@ its current `start` anyway (the phone already ignores an identical `start`).
   unlevelled frame); after that, or when the phone never sends orientation (old
   app, no sensor, `started.camera.orientation = false`), centre crop to 16:9 and
   scale, with the zoom smoothing reset (*implementer's call*).
-- **Config:** `[level]` section: `enabled = true` (default), `smooth_s = 0.25`
+- **Config:** `[level]` section: `enabled = true` (default), `smooth_s = 0.25` (changed to 1.0 after hardware A/B, see findings)
   (0 = no shake smoothing, levelling only), `capture_width = 1440`,
   `capture_height = 1080`. `enabled = false` → today's pipeline exactly (phone asked
   for output size, no orientation).
