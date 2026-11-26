@@ -5,9 +5,13 @@ edition = "2021"
 # slice::as_chunks
 rust-version = "1.88"
 
+[workspace]
+members = [".", "frameshare"]
+
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+frameshare = { path = "frameshare" }
 clap = { version = "4.6.10", features = ["derive"] }
 env_logger = "0.11.12"
 hex = "0.4"

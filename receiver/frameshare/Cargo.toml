@@ -1,0 +1,8 @@
+[package]
+name = "frameshare"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Shared-memory frame handoff between phonecam.exe and the virtual camera DLL"
+
+[dependencies]
