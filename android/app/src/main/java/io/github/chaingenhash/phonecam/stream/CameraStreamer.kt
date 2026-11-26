@@ -45,11 +45,11 @@ class CameraStreamer(
         val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
         Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
         try {
-            val enc = H264Encoder(cfg) { au, ptsUs, _ ->
+            val enc = H264Encoder(cfg, onAccessUnit = { au, ptsUs, isKey ->
                 val packets = packetizer.packetize(au, ptsUs * 90 / 1000)
-                udp.send(packets)
+                udp.send(packets, isKey)
                 countFrame(au.size)
-            }
+            }, onFatal = ::fail)
             encoder = enc
             enc.start()
             openCamera(enc)
@@ -86,7 +86,7 @@ class CameraStreamer(
         if (elapsed >= 5000) {
             val fps = windowFrames * 1000.0 / elapsed
             val kbps = windowBytes * 8.0 / elapsed
-            val status = "%.1f fps, %.0f kbps, %d AUs dropped at UDP queue".format(fps, kbps, sender?.droppedAccessUnits ?: 0)
+            val status = "%.1f fps, %.0f kbps, %d AUs dropped by send queue".format(fps, kbps, sender?.droppedAccessUnits ?: 0)
             Log.i(TAG, "stats: $status")
             onStatus(status)
             windowStartMs = now; windowFrames = 0; windowBytes = 0

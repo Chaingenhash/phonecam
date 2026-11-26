@@ -18,6 +18,7 @@ import io.github.chaingenhash.phonecam.stream.StreamConfig
 class StreamService : Service() {
     private var streamer: CameraStreamer? = null
     private val main = Handler(Looper.getMainLooper())
+    private var failed = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -38,15 +39,17 @@ class StreamService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         streamer?.stop()
         status = "starting"
+        failed = false
         running = true
         streamer = try {
             CameraStreamer(this, cfg,
                 onStatus = { status = it },
-                onFatal = { msg -> main.post { status = msg; stopSelf() } },
+                onFatal = { msg -> main.post { failed = true; status = msg; stopSelf() } },
             ).also { it.start() }
         } catch (e: Exception) {
             Log.e(TAG, "service: failed to start streaming", e)
             status = "error: ${e.message}"
+            failed = true
             stopSelf()
             null
         }
@@ -57,7 +60,7 @@ class StreamService : Service() {
         streamer?.stop()
         streamer = null
         running = false
-        if (!status.startsWith("error") && !status.startsWith("camera:")) status = "stopped"
+        if (!failed) status = "stopped" // keep the error visible in MainActivity's status line
         Log.i(TAG, "service: destroyed")
         super.onDestroy()
     }

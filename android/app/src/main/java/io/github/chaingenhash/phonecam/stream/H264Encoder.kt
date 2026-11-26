@@ -21,6 +21,7 @@ private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
 class H264Encoder(
     private val cfg: StreamConfig,
     private val onAccessUnit: (ByteArray, Long, Boolean) -> Unit,
+    private val onFatal: (String) -> Unit = {},
 ) {
     private val codecInfo: MediaCodecInfo = pickCodec()
     val codecName: String = codecInfo.name
@@ -55,9 +56,15 @@ class H264Encoder(
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
-        codec.setCallback(Callback(), Handler(thread.looper))
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = codec.createInputSurface()
+        try {
+            codec.setCallback(Callback(), Handler(thread.looper))
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = codec.createInputSurface()
+        } catch (e: Exception) {
+            codec.release()
+            thread.quitSafely()
+            throw e
+        }
     }
 
     fun start() = codec.start()
@@ -106,7 +113,10 @@ class H264Encoder(
         }
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-            Log.e(TAG, "encoder error", e)
+            Log.e(TAG, "encoder error transient=${e.isTransient} recoverable=${e.isRecoverable}", e)
+            // Transient errors resolve themselves; anything else (including "recoverable", which needs a
+            // stop/configure/start cycle we do not do) leaves the encoder producing nothing, so fail loudly.
+            if (!e.isTransient) onFatal("error: encoder ${e.diagnosticInfo}")
         }
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {

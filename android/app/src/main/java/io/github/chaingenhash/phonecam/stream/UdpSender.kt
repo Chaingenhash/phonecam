@@ -4,20 +4,18 @@ import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.util.concurrent.ArrayBlockingQueue
 
-/** Sends RTP packets from its own thread. [send] never blocks; it drops when the queue is full. */
+/** Sends RTP packets from its own thread. [send] never blocks; backlog policy is [SendQueue]. */
 class UdpSender(private val host: String, private val port: Int) {
-    private val queue = ArrayBlockingQueue<List<ByteArray>>(120)
+    private val queue = SendQueue<List<ByteArray>>(capacity = 3)
     @Volatile private var running = true
     private val socket = DatagramSocket()
-    @Volatile var droppedAccessUnits = 0L
-        private set
+    val droppedAccessUnits: Long get() = queue.dropped
 
     private val thread = Thread({ loop() }, "phonecam-udp").apply { start() }
 
-    fun send(packets: List<ByteArray>) {
-        if (!queue.offer(packets)) droppedAccessUnits++
+    fun send(packets: List<ByteArray>, isKey: Boolean) {
+        queue.offer(packets, isKey)
     }
 
     fun close() {
