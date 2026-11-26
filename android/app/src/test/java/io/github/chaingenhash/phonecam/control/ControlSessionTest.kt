@@ -282,7 +282,7 @@ class ControlSessionTest {
         assertEquals(Vectors.ex("phone_pub"), pub.getString("phone_pub"))
 
         val reveal = s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0 + 200)
-        assertEquals(listOf<SessionAction>(ShowCode(Vectors.ex("code"))), reveal)
+        assertEquals(listOf<SessionAction>(ShowCode(Vectors.ex("code"), "desk")), reveal)
 
         val confirm = s.onMessage(msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), t0 + 300)
         val save = confirm.filterIsInstance<SavePairing>().single()
@@ -373,5 +373,106 @@ class ControlSessionTest {
         s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0)
         assertEquals(t0 + PairingWindow.DURATION_MS, s.closeDeadlineMs())
         assertNull(authed().closeDeadlineMs())
+    }
+
+    // ---- the code never outlives its session; one pairing connection at a time ----
+
+    private val pairReveal get() = msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub"))
+
+    /** A session that has shown the code (state Revealed) and holds the pairing lock. */
+    private fun revealed(window: PairingWindow): ControlSession = session(window = window).also {
+        assertEquals(listOf("pair_pub"), pairStart(it).types())
+        assertTrue(it.onMessage(pairReveal, t0).single() is ShowCode)
+    }
+
+    private fun assertHidesThenCloses(out: List<SessionAction>) {
+        assertEquals(1, out.count { it == SessionAction.HideCode })
+        assertTrue(out.indexOf(SessionAction.HideCode) < out.indexOf(Close))
+        assertEquals(Close, out.last())
+    }
+
+    @Test
+    fun codeHiddenOnEveryClosingMessage() {
+        val bad = Vectors.exBytes("mac_pc").also { it[0] = (it[0].toInt() xor 1).toByte() }
+        val closing = listOf(
+            auth(mac = Hex.encode(bad)), // auth_fail
+            startMsg, // known type out of place
+            msg("pair_start", "pc_id" to "x", "pc_name" to "y", "pc_commit" to Vectors.ex("commit")), // repeated
+            msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), // out of order
+            msg("pair_confirm"), // malformed
+        )
+        for (m in closing) {
+            val window = openWindow()
+            val s = revealed(window)
+            assertHidesThenCloses(s.onMessage(m, t0))
+            // The lock is free again for another connection.
+            assertEquals(m.toString(), listOf("pair_pub"), pairStart(session(window = window)).types())
+        }
+    }
+
+    @Test
+    fun codeHiddenOnSuccessfulAuth() {
+        val window = openWindow()
+        val s = revealed(window)
+        val out = s.onMessage(auth(), t0)
+        assertEquals(SessionAction.HideCode, out.first())
+        assertEquals(listOf("auth_ok"), out.types())
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
+
+    @Test
+    fun onClosedHidesCodeAndReleasesLock() {
+        val window = openWindow()
+        val s = revealed(window)
+        assertEquals(listOf<SessionAction>(SessionAction.HideCode), s.onClosed())
+        assertEquals(emptyList<SessionAction>(), s.onClosed()) // idempotent
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+        // A session that never paired has nothing to hide.
+        assertEquals(emptyList<SessionAction>(), session().onClosed())
+        assertEquals(emptyList<SessionAction>(), authed().onClosed())
+    }
+
+    @Test
+    fun onClosedAfterPairPubReleasesLockWithoutHiding() {
+        val window = openWindow()
+        val s = session(window = window)
+        pairStart(s)
+        assertEquals(emptyList<SessionAction>(), s.onClosed())
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
+
+    @Test
+    fun secondConcurrentPairStartRefused() {
+        val window = openWindow()
+        val first = session(window = window)
+        assertEquals(listOf("pair_pub"), pairStart(first).types())
+        val out = pairStart(session(window = window))
+        assertEquals(listOf("pair_refused"), out.types())
+        assertEquals(Close, out.last())
+        // The first pairing is unaffected and completes.
+        assertTrue(first.onMessage(pairReveal, t0).single() is ShowCode)
+        first.onClosed()
+        // Lock released: a new connection may pair.
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
+
+    @Test
+    fun lockReleasedAfterBadConfirm() {
+        val window = openWindow()
+        val s = revealed(window)
+        s.onMessage(msg("pair_confirm", "mac" to "00".repeat(32)), t0)
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
+
+    @Test
+    fun pcNameIsSanitised() {
+        assertEquals("evil pc", ControlSession.sanitizeName("ev\u0000il\u202e pc\n"))
+        assertEquals(64, ControlSession.sanitizeName("x".repeat(500)).length)
+        // Never ends on half a surrogate pair.
+        val name = ControlSession.sanitizeName("a".repeat(63) + "\uD83D\uDE00")
+        assertEquals(63, name.length)
+        val s = session(window = openWindow())
+        s.onMessage(msg("pair_start", "pc_id" to "p", "pc_name" to "lap\u0007top", "pc_commit" to Vectors.ex("commit")), t0)
+        assertEquals(ShowCode(Vectors.ex("code"), "laptop"), s.onMessage(pairReveal, t0).single())
     }
 }

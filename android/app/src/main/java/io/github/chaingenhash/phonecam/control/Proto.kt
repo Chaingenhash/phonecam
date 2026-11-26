@@ -16,6 +16,13 @@ import java.io.OutputStream
 object Proto {
     const val MAX_FRAME = 65536
 
+    /**
+     * Deepest `{`/`[` nesting accepted. Android's org.json parses recursively
+     * with no depth limit, so a 64 KiB frame of `[[[[...` would overflow the
+     * stack (an Error, which kills the process) before any JSONException.
+     */
+    const val MAX_DEPTH = 64
+
     fun write(out: OutputStream, msg: JSONObject) {
         val body = msg.toString().toByteArray(Charsets.UTF_8)
         if (body.size > MAX_FRAME) throw IOException("frame too large: ${body.size}")
@@ -36,15 +43,43 @@ object Proto {
         if (len > MAX_FRAME) throw IOException("frame too large: $len")
         val body = ByteArray(len.toInt())
         din.readFully(body)
+        val text = String(body, Charsets.UTF_8)
+        if (nestingExceeds(text, MAX_DEPTH)) throw IOException("JSON nested deeper than $MAX_DEPTH")
         val msg = try {
-            val tok = JSONTokener(String(body, Charsets.UTF_8))
+            val tok = JSONTokener(text)
             val o = JSONObject(tok)
             if (tok.nextClean() != 0.toChar()) throw IOException("trailing data after JSON object")
             o
         } catch (e: JSONException) {
             throw IOException("bad JSON: ${e.message}", e)
+        } catch (e: StackOverflowError) {
+            throw IOException("JSON too deeply nested", e) // belt and braces for the scan above
         }
         if (msg.opt("t") !is String) throw IOException("message without a string \"t\"")
         return msg
+    }
+
+    /** True if `{`/`[` outside string literals nest deeper than [limit]. */
+    internal fun nestingExceeds(text: String, limit: Int): Boolean {
+        var depth = 0
+        var inString = false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (inString) {
+                when (c) {
+                    '\\' -> i++ // skip the escaped character
+                    '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{', '[' -> if (++depth > limit) return true
+                    '}', ']' -> depth--
+                }
+            }
+            i++
+        }
+        return false
     }
 }

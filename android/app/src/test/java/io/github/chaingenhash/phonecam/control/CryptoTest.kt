@@ -64,6 +64,7 @@ class CryptoTest {
         assertEquals("ab0f", Hex.encode(byteArrayOf(0xab.toByte(), 0x0f)))
         assertEquals(null, Hex.decodeOrNull("abc"))
         assertEquals(null, Hex.decodeOrNull("zz"))
+        assertEquals(null, Hex.decodeOrNull("\uff11\uff12")) // fullwidth digits are not hex
         assertEquals(null, Hex.decode32OrNull("ab"))
     }
 }

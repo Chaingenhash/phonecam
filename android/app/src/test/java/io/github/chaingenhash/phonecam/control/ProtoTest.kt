@@ -79,4 +79,28 @@ class ProtoTest {
         }
         assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(ByteArray(0))) }
     }
+
+    @Test
+    fun deepNestingRejected() {
+        val deep = "{\"t\":\"x\",\"a\":" + "[".repeat(20_000) + "]".repeat(20_000) + "}"
+        assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(frame(deep.toByteArray()))) }
+        // Rejected by our scan, not by the test jar's own depth limit (Android's org.json has none).
+        assertEquals(true, Proto.nestingExceeds(deep, Proto.MAX_DEPTH))
+    }
+
+    @Test
+    fun depthLimitIsInclusiveAndIgnoresStrings() {
+        // Object = depth 1, then 63 arrays = depth 64: accepted.
+        val ok = "{\"t\":\"x\",\"a\":" + "[".repeat(63) + "]".repeat(63) + "}"
+        assertEquals("x", Proto.read(ByteArrayInputStream(frame(ok.toByteArray()))).getString("t"))
+        val over = "{\"t\":\"x\",\"a\":" + "[".repeat(64) + "]".repeat(64) + "}"
+        assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(frame(over.toByteArray()))) }
+        // Brackets and escaped quotes inside strings do not count.
+        val str = "{\"t\":\"x\",\"s\":\"\\\"" + "[{".repeat(1000) + "\"}"
+        assertEquals("x", Proto.read(ByteArrayInputStream(frame(str.toByteArray()))).getString("t"))
+        // Escaped backslash ends the string, so the brackets after it count: "\\"[[
+        assertEquals(true, Proto.nestingExceeds("\"\\\\\"[[", 1))
+        // Escaped quote keeps the string open, so the brackets inside it do not: "\"[["
+        assertEquals(false, Proto.nestingExceeds("\"\\\"[[\"", 1))
+    }
 }

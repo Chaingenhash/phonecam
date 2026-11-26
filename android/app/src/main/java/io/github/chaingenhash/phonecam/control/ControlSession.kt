@@ -28,8 +28,8 @@ sealed interface SessionAction {
 
     data object StopCamera : SessionAction
 
-    /** Display the 6-digit pairing code. */
-    data class ShowCode(val code: String) : SessionAction
+    /** Display the 6-digit pairing code and the (sanitised) name of the PC pairing. */
+    data class ShowCode(val code: String, val pcName: String) : SessionAction
 
     /** Remove the pairing code from the screen (pairing finished or aborted). */
     data object HideCode : SessionAction
@@ -55,11 +55,14 @@ data class CameraState(val start: SessionAction.StartCamera?, val ssrc: Int, val
  * Pairing mode ("Pair new PC"): open for [DURATION_MS], closed early by a
  * successful pairing or [MAX_FAILED_CONFIRMS] wrong confirmations. One instance
  * is shared by every connection (each failed confirm closes its connection).
+ * Only one connection may pair at a time: the first `pair_start` takes the
+ * lock ([tryAcquire]) until that session ends ([release]).
  * Thread-safe; time is passed in.
  */
 class PairingWindow {
     private var until: Long? = null
     private var failures = 0
+    private var owner: Any? = null
 
     @get:Synchronized
     val untilMs: Long? get() = until
@@ -76,6 +79,20 @@ class PairingWindow {
     @Synchronized
     fun close() {
         until = null
+        owner = null
+    }
+
+    /** Lock pairing to [who]; false if the window is closed or another session holds it. */
+    @Synchronized
+    fun tryAcquire(who: Any, nowMs: Long): Boolean {
+        if (!isOpen(nowMs) || (owner != null && owner !== who)) return false
+        owner = who
+        return true
+    }
+
+    @Synchronized
+    fun release(who: Any) {
+        if (owner === who) owner = null
     }
 
     @Synchronized
@@ -157,11 +174,22 @@ class ControlSession(
         else -> openedAtMs + UNAUTH_LIMIT_MS
     }
 
-    fun onMessage(msg: JSONObject, nowMs: Long): List<SessionAction> = try {
-        dispatch(msg, nowMs)
-    } catch (e: JSONException) {
-        listOf(SessionAction.Close) // a known message with missing/mistyped fields
+    fun onMessage(msg: JSONObject, nowMs: Long): List<SessionAction> {
+        val out = try {
+            dispatch(msg, nowMs)
+        } catch (e: JSONException) {
+            listOf(SessionAction.Close) // a known message with missing/mistyped fields
+        }
+        // Every path that closes the connection also ends a pairing in progress.
+        val i = out.indexOf(SessionAction.Close)
+        return if (i >= 0 && pair != PairState.Idle) out.subList(0, i) + endPairing() + out.subList(i, out.size) else out
     }
+
+    /**
+     * The connection is gone (EOF, I/O error, deadline, server shutdown). Hides
+     * a code this session showed and releases the pairing lock. Idempotent.
+     */
+    fun onClosed(): List<SessionAction> = endPairing()
 
     /** The camera is running; announces `started` to an authenticated PC. */
     fun onCameraStarted(ssrc: Int, clock: String): List<SessionAction> {
@@ -222,7 +250,8 @@ class ControlSession(
             Crypto.eq(Crypto.authMacPc(p.secret, nonce, pcNonce), mac)
         if (!ok) return listOf(SessionAction.Reply(JSONObject().put("t", "auth_fail")), SessionAction.Close)
         authenticated = true
-        val out = mutableListOf<SessionAction>(
+        val out = endPairing().toMutableList() // an authenticated connection does not pair
+        out.add(
             SessionAction.Reply(
                 JSONObject().put("t", "auth_ok").put("mac", Hex.encode(Crypto.authMacPhone(p!!.secret, nonce, pcNonce!!))),
             ),
@@ -254,12 +283,13 @@ class ControlSession(
 
     private fun onPairStart(msg: JSONObject, nowMs: Long): List<SessionAction> {
         val pcId = msg.getString("pc_id")
-        val pcName = msg.getString("pc_name")
+        val pcName = sanitizeName(msg.getString("pc_name"))
         val commitHex = msg.getString("pc_commit")
-        if (!pairingWindow.isOpen(nowMs)) {
+        // Closed window, or another connection is already pairing: refuse.
+        if (!pairingWindow.tryAcquire(this, nowMs)) {
             return listOf(SessionAction.Reply(JSONObject().put("t", "pair_refused")), SessionAction.Close)
         }
-        val commit = Hex.decode32OrNull(commitHex) ?: return abort()
+        val commit = Hex.decode32OrNull(commitHex) ?: return abort() // abort() releases the lock
         val priv = ByteArray(32).also { rng.nextBytes(it) }
         val pub = X25519.publicKey(priv)
         pair = PairState.Committed(pcId, pcName, commit, priv, pub)
@@ -274,7 +304,7 @@ class ControlSession(
         if (shared.all { it == 0.toByte() }) return abort() // low-order point: not contributory
         val (secret, confirmKey) = Crypto.derivePairKeys(shared, nonce, pcPub, st.phonePub)
         pair = PairState.Revealed(st.pcId, st.pcName, secret, confirmKey)
-        return listOf(SessionAction.ShowCode(Crypto.pairCode(confirmKey)))
+        return listOf(SessionAction.ShowCode(Crypto.pairCode(confirmKey), st.pcName))
     }
 
     private fun onPairConfirm(st: PairState.Revealed, msg: JSONObject, nowMs: Long): List<SessionAction> {
@@ -286,21 +316,20 @@ class ControlSession(
         }
         val saved = StoredPairing(st.pcId, st.pcName, st.secret)
         pairing = saved
+        val hide = endPairing()
         pairingWindow.close()
-        pair = PairState.Idle
         openedAtMs = nowMs // back to an ordinary unauthenticated connection: a fresh 5 s
-        return listOf(
-            SessionAction.SavePairing(saved.pcId, saved.pcName, saved.secret),
-            SessionAction.HideCode,
+        return listOf<SessionAction>(SessionAction.SavePairing(saved.pcId, saved.pcName, saved.secret)) + hide + listOf(
             SessionAction.Reply(
                 JSONObject().put("t", "pair_ok").put("mac", Hex.encode(Crypto.confirmMac(st.confirmKey, "phone-confirm"))),
             ),
         )
     }
 
-    /** Leave the pairing flow; HideCode if a code was on screen. */
+    /** Leave the pairing flow: release the pairing lock; HideCode if a code was on screen. */
     private fun endPairing(): List<SessionAction> {
         val shown = pair is PairState.Revealed
+        pairingWindow.release(this)
         pair = PairState.Idle
         return if (shown) listOf(SessionAction.HideCode) else emptyList()
     }
@@ -316,6 +345,14 @@ class ControlSession(
 
     companion object {
         const val UNAUTH_LIMIT_MS = 5_000L
+        const val MAX_NAME = 64
+
+        /** For display: no control or bidi/format characters, at most [MAX_NAME] chars. */
+        fun sanitizeName(s: String): String = s
+            .filter { !Character.isISOControl(it) && Character.getType(it) != Character.FORMAT.toInt() }
+            .trim()
+            .take(MAX_NAME)
+            .let { if (it.isNotEmpty() && it.last().isHighSurrogate()) it.dropLast(1) else it }
 
         /** Every v1 message type; any of these out of place before auth closes the connection. */
         private val KNOWN_TYPES = setOf(
