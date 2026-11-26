@@ -149,6 +149,8 @@ Open phonecam once and work through **Start after reboot - one-time settings** o
 
 Then reboot the phone to test: without touching it, join a call on the PC. The main screen shows `Last boot: started automatically at HH:MM`. If the camera is still refused, the PC's test card says `Phone camera blocked - open phonecam on the phone once`; opening the app fixes it until the next reboot.
 
+With a PIN, pattern or password lock, Android starts apps only after the first unlock following a reboot; with a plain swipe lock (or none) no touch is needed. Tested on Android 13 only: Android 14+ restricts background camera services further.
+
 Device Owner mode would make this sturdier but needs a factory reset; it is not supported yet.
 
 Headless ready mode over adb:

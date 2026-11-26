@@ -3,6 +3,8 @@ package io.github.chaingenhash.phonecam
 import android.app.Activity
 import android.os.Bundle
 import android.util.Log
+import io.github.chaingenhash.phonecam.ready.BootStart
+import io.github.chaingenhash.phonecam.ready.LastBoot
 
 /**
  * Invisible, short-lived activity opened at boot: a camera service started while the app has a
@@ -14,6 +16,8 @@ class BootTrampolineActivity : Activity() {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         Log.i("phonecam", "boot: trampoline visible, starting ready mode")
+        // Proof that the activity ran: BootReceiver falls back to a direct start otherwise.
+        Prefs(this).lastBoot = LastBoot(System.currentTimeMillis(), BootStart.TRAMPOLINE)
         try {
             ReadyService.start(this)
         } catch (e: Exception) {

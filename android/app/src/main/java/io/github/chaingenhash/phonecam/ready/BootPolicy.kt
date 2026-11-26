@@ -19,4 +19,11 @@ object BootPolicy {
         overlayAllowed -> BootStart.TRAMPOLINE
         else -> BootStart.DIRECT
     }
+
+    /**
+     * Whether the trampoline activity actually ran for a request made at [requestedAtMs]: it
+     * records itself in [last]. Android may drop a background activity start without an error.
+     */
+    fun trampolineRan(last: LastBoot?, requestedAtMs: Long): Boolean =
+        last != null && last.mode == BootStart.TRAMPOLINE && last.atMs >= requestedAtMs
 }

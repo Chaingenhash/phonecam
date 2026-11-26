@@ -17,4 +17,12 @@ class BootPolicyTest {
     @Test
     fun bootWithoutOverlayStartsServiceDirectly() =
         assertEquals(BootStart.DIRECT, BootPolicy.decide(paired = true, overlayAllowed = false))
+
+    @Test
+    fun trampolineRanOnlyIfItRecordedAfterTheRequest() {
+        assertEquals(false, BootPolicy.trampolineRan(null, requestedAtMs = 1_000))
+        assertEquals(false, BootPolicy.trampolineRan(LastBoot(500, BootStart.TRAMPOLINE), requestedAtMs = 1_000))
+        assertEquals(false, BootPolicy.trampolineRan(LastBoot(2_000, BootStart.DIRECT), requestedAtMs = 1_000))
+        assertEquals(true, BootPolicy.trampolineRan(LastBoot(1_200, BootStart.TRAMPOLINE), requestedAtMs = 1_000))
+    }
 }

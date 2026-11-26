@@ -3,6 +3,8 @@ package io.github.chaingenhash.phonecam
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import io.github.chaingenhash.phonecam.ready.BootPolicy
@@ -20,20 +22,38 @@ class BootReceiver : BroadcastReceiver() {
         val prefs = Prefs(ctx)
         val mode = BootPolicy.decide(prefs.pairing != null, Settings.canDrawOverlays(ctx))
         Log.i(TAG, "boot: $mode")
-        prefs.lastBoot = LastBoot(System.currentTimeMillis(), mode)
+        val requestedAt = System.currentTimeMillis()
         when (mode) {
-            BootStart.NONE -> Unit
+            BootStart.NONE -> prefs.lastBoot = LastBoot(requestedAt, mode)
             BootStart.TRAMPOLINE -> try {
                 ctx.startActivity(Intent(ctx, BootTrampolineActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                // The trampoline records itself; Android may drop the start silently (e.g. MIUI's
+                // background pop-up permission off), so check and fall back.
+                val pending = goAsync()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        if (!BootPolicy.trampolineRan(prefs.lastBoot, requestedAt)) {
+                            Log.w(TAG, "boot: trampoline did not open; starting directly, camera may be blocked")
+                            direct(ctx, prefs)
+                        }
+                    } finally {
+                        pending.finish()
+                    }
+                }, TRAMPOLINE_WAIT_MS)
             } catch (e: Exception) {
-                Log.w(TAG, "boot: cannot open the trampoline, starting the service directly (camera may be blocked): $e")
-                startDirect(ctx)
+                Log.w(TAG, "boot: cannot open the trampoline, starting directly (camera may be blocked): $e")
+                direct(ctx, prefs)
             }
             BootStart.DIRECT -> {
                 Log.w(TAG, "boot: not allowed to draw over other apps; starting directly, camera may be blocked")
-                startDirect(ctx)
+                direct(ctx, prefs)
             }
         }
+    }
+
+    private fun direct(ctx: Context, prefs: Prefs) {
+        prefs.lastBoot = LastBoot(System.currentTimeMillis(), BootStart.DIRECT)
+        startDirect(ctx)
     }
 
     private fun startDirect(ctx: Context) = try {
@@ -42,5 +62,9 @@ class BootReceiver : BroadcastReceiver() {
         Log.e(TAG, "boot: cannot start the ready service", e)
     }
 
-    private companion object { const val TAG = "phonecam" }
+    private companion object {
+        const val TAG = "phonecam"
+        /** Within goAsync's ~10 s budget; the trampoline opens in well under a second. */
+        const val TRAMPOLINE_WAIT_MS = 5000L
+    }
 }

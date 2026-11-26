@@ -27,9 +27,13 @@ fun setupRows(isMiui: Boolean, overlayAllowed: Boolean, batteryUnrestricted: Boo
     return rows
 }
 
-/** "Last boot: …" line for the main screen. [nowMs] is unused today but keeps the call testable. */
-fun lastBootText(last: LastBoot?, @Suppress("UNUSED_PARAMETER") nowMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+/**
+ * "Last boot: …" line for the main screen. [bootAtMs]: wall-clock time of the current boot; a
+ * record older than that means the app did not start itself this time.
+ */
+fun lastBootText(last: LastBoot?, bootAtMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
     if (last == null) return "Last boot: not seen yet"
+    if (last.atMs < bootAtMs) return "Last boot: app did not start after the last reboot - check the settings above"
     val at = DateTimeFormatter.ofPattern("HH:mm").withZone(zone).format(Instant.ofEpochMilli(last.atMs))
     return "Last boot: " + when (last.mode) {
         BootStart.TRAMPOLINE -> "started automatically at $at"

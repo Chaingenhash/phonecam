@@ -231,7 +231,8 @@ class MainActivity : Activity() {
             Settings.canDrawOverlays(this),
             getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true,
         )
-        lastBootView.text = lastBootText(prefs.lastBoot, System.currentTimeMillis())
+        val bootText = lastBootText(prefs.lastBoot, System.currentTimeMillis() - SystemClock.elapsedRealtime())
+        if (lastBootView.text.toString() != bootText) lastBootView.text = bootText
         if (rows == shownRows) return
         shownRows = rows
         setupView.removeAllViews()

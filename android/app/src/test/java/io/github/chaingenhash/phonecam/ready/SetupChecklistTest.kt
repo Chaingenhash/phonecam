@@ -28,9 +28,16 @@ class SetupChecklistTest {
 
     @Test
     fun lastBootTexts() {
-        assertEquals("Last boot: not seen yet", lastBootText(null, 0))
-        assertTrue(lastBootText(LastBoot(0, BootStart.TRAMPOLINE), 60_000).startsWith("Last boot: started automatically"))
-        assertTrue(lastBootText(LastBoot(0, BootStart.DIRECT), 60_000).contains("camera may be blocked"))
-        assertTrue(lastBootText(LastBoot(0, BootStart.NONE), 60_000).contains("not paired"))
+        assertEquals("Last boot: not seen yet", lastBootText(null, bootAtMs = 0))
+        assertTrue(lastBootText(LastBoot(60_000, BootStart.TRAMPOLINE), bootAtMs = 0).startsWith("Last boot: started automatically"))
+        assertTrue(lastBootText(LastBoot(60_000, BootStart.DIRECT), bootAtMs = 0).contains("camera may be blocked"))
+        assertTrue(lastBootText(LastBoot(60_000, BootStart.NONE), bootAtMs = 0).contains("not paired"))
+    }
+
+    @Test
+    fun staleLastBootSaysNotStarted() {
+        // Recorded before the current boot: the app did not start this time.
+        val text = lastBootText(LastBoot(1_000, BootStart.TRAMPOLINE), bootAtMs = 50_000)
+        assertTrue(text, text.contains("did not start after the last reboot"))
     }
 }
