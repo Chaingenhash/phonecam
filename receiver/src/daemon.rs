@@ -12,10 +12,17 @@
 //! - **control thread**: owns the core and the [`SessionHandle`], and carries
 //!   out actions. Each `Connect` runs `connect_session` on its own thread.
 //! - **discovery** (mDNS browse) and the **usage watcher** feed inputs.
+//! - **status socket** ([`serve_status`]): each client's requests are
+//!   forwarded to the control thread, which answers them.
+//! - **pairing** (`phonecam pair`): one worker thread at a time runs
+//!   `pair_begin` / `confirm` and saves `pairing.json`; the control thread then
+//!   swaps the core's pairing in place ([`DaemonCore::set_pairing`]).
 //!
 //! Every input reaches the control thread through one bounded queue.
+//! [`DaemonHandle::wait`] returns as soon as the video or control thread ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -31,14 +38,16 @@ use anyhow::Context;
 use log::{debug, info, warn};
 
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
-use crate::control::pairing::{load_pairing, Pairing};
+use crate::control::pairing::{
+    hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
+};
 use crate::control::proto::Msg;
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
 use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats};
 use crate::sink::{watch_client_usage, FrameSink, LoopbackSink};
-use crate::status::{StatusReply, StatusRequest, StatusSnapshot};
+use crate::status::{self, StatusReply, StatusRequest, StatusServer, StatusSnapshot};
 
 /// Wait before reconnect attempt n (1-based); the last value is the cap.
 pub const BACKOFF: [Duration; 4] = [
@@ -61,6 +70,11 @@ const INPUT_QUEUE: usize = 1024;
 /// Control-thread wake-up interval when no input arrives (timers).
 const TICK: Duration = Duration::from_millis(100);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pair (connect + 5 s exchange) and PairCode (5 s confirm + save).
+const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// A pairing waiting for its code is dropped after this (the phone's own
+/// pairing window is 2 min too).
+pub const PAIR_CODE_WAIT: Duration = Duration::from_secs(120);
 
 pub struct DaemonConfig {
     pub width: u32,
@@ -218,8 +232,8 @@ impl DaemonCore {
                 self.phones.insert(ep.phone_id.clone(), ep);
             }
             DaemonInput::Session(ev) => self.on_session(ev, now, &mut acts),
-            DaemonInput::ConnectFailed(_) => {
-                if let Conn::Connecting(_) = self.conn {
+            DaemonInput::ConnectFailed(why) => match self.conn {
+                Conn::Connecting(_) => {
                     self.conn = Conn::Idle;
                     let wait = if self.rejected {
                         BACKOFF[BACKOFF.len() - 1]
@@ -229,7 +243,11 @@ impl DaemonCore {
                     };
                     self.next_attempt = Some(now + wait);
                 }
-            }
+                // `connect_session` reported Authenticated and then failed: no
+                // `Closed` will follow, so treat it as one.
+                Conn::Connected(_) => self.on_session(SessionEvent::Closed(why), now, &mut acts),
+                Conn::Idle => {}
+            },
             DaemonInput::Status(req, reply) => {
                 let r = match req {
                     StatusRequest::Status => self.status(),
@@ -237,9 +255,18 @@ impl DaemonCore {
                         self.od.on_manual_start();
                         StatusReply::Ok
                     }
-                    _ => StatusReply::Error {
-                        msg: "not implemented".into(),
-                    },
+                    // The shell deletes pairing.json first.
+                    StatusRequest::Forget => {
+                        self.unpair_and_reset(None, &mut acts);
+                        StatusReply::Ok
+                    }
+                    // Pairing needs I/O: the shell runs it (see `pair_target`
+                    // and `set_pairing`).
+                    StatusRequest::Pair { .. } | StatusRequest::PairCode { .. } => {
+                        StatusReply::Error {
+                            msg: "pairing is not available here".into(),
+                        }
+                    }
                 };
                 let _ = reply.send(r);
             }
@@ -248,6 +275,62 @@ impl DaemonCore {
         }
         self.step(now, &mut acts);
         acts
+    }
+
+    /// Replace the pairing in place (new pairing, or `None` = forget): any
+    /// current session is dropped and the next attempt uses the new secret
+    /// at once, with the backoff reset.
+    pub fn set_pairing(&mut self, pairing: Option<Pairing>, now: Instant) -> Vec<Action> {
+        self.now = now;
+        let mut acts = Vec::new();
+        self.unpair_and_reset(pairing, &mut acts);
+        self.step(now, &mut acts);
+        acts
+    }
+
+    fn unpair_and_reset(&mut self, pairing: Option<Pairing>, acts: &mut Vec<Action>) {
+        if self.conn != Conn::Idle {
+            acts.push(Action::CloseSession);
+            self.session_lost();
+        }
+        self.conn = Conn::Idle;
+        self.failures = 0;
+        self.rejected = false;
+        self.next_attempt = None;
+        self.allowed_until = None;
+        self.clock = ClockSync::new();
+        self.set_allowed(None, acts);
+        self.pairing = pairing;
+    }
+
+    /// Which phone `phonecam pair` should talk to. `Err` is the reply to send
+    /// instead: the list of phones when several were discovered and none was
+    /// chosen, or an error.
+    pub fn pair_target(&self, phone_id: Option<&str>) -> Result<SocketAddr, Box<StatusReply>> {
+        if let Some(o) = self.cfg.phone_override {
+            return Ok(o);
+        }
+        let err = |msg: String| Err(Box::new(StatusReply::Error { msg }));
+        if let Some(id) = phone_id {
+            return match self.phones.get(&id.to_ascii_lowercase()) {
+                Some(ep) => Ok(ep.addr),
+                None => err(format!("phone {id} not found on the network")),
+            };
+        }
+        let mut found: Vec<&PhoneEndpoint> = self.phones.values().collect();
+        match found.len() {
+            0 => err("no phone found on the network; open the app and tap Pair new PC".into()),
+            1 => Ok(found[0].addr),
+            _ => {
+                found.sort_by(|a, b| (&a.name, &a.phone_id).cmp(&(&b.name, &b.phone_id)));
+                Err(Box::new(StatusReply::Phones {
+                    phones: found
+                        .iter()
+                        .map(|e| (e.phone_id.clone(), e.name.clone(), e.addr.ip().to_string()))
+                        .collect(),
+                }))
+            }
+        }
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
@@ -471,12 +554,27 @@ impl DaemonCore {
 
 // ---------------------------------------------------------------- I/O shell
 
+/// A pairing worker's reply channel for the typed code.
+type CodeTx = mpsc::Sender<(String, mpsc::Sender<StatusReply>)>;
+
 enum ShellInput {
     Core(DaemonInput),
+    /// A status-socket request; `closed` disconnects when its client leaves.
+    Request(
+        StatusRequest,
+        mpsc::Sender<StatusReply>,
+        Option<Receiver<()>>,
+    ),
     /// `connect_session` succeeded for attempt `gen`.
     SessionUp(u64, SessionHandle),
     Session(u64, SessionEvent),
     ConnectFailed(u64, String),
+    /// Pairing job `job` is over; on success the new pairing (already saved)
+    /// and the client waiting for `Paired`.
+    PairEnded {
+        job: u64,
+        paired: Option<(Pairing, mpsc::Sender<StatusReply>)>,
+    },
     Shutdown,
 }
 
@@ -490,6 +588,42 @@ impl DaemonSender {
     pub fn send(&self, input: DaemonInput) -> bool {
         self.0.send(ShellInput::Core(input)).is_ok()
     }
+
+    /// Ask the daemon and wait for its reply. `closed` (for `Pair`) tells a
+    /// waiting pairing that its client went away.
+    pub fn request(&self, req: StatusRequest, closed: Option<Receiver<()>>) -> StatusReply {
+        let timeout = match req {
+            StatusRequest::Pair { .. } | StatusRequest::PairCode { .. } => PAIR_REPLY_TIMEOUT,
+            _ => STATUS_TIMEOUT,
+        };
+        let (tx, rx) = mpsc::channel();
+        if self.0.send(ShellInput::Request(req, tx, closed)).is_err() {
+            return StatusReply::Error {
+                msg: "the daemon is stopping".into(),
+            };
+        }
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| StatusReply::Error {
+                msg: "the daemon did not answer".into(),
+            })
+    }
+}
+
+/// Serve the status socket at `path`, answering from the daemon behind `input`.
+pub fn serve_status(path: &Path, input: DaemonSender) -> anyhow::Result<StatusServer> {
+    status::serve(path, move |req, conn| {
+        let closed = matches!(req, StatusRequest::Pair { .. }).then(|| conn.closed_signal());
+        input.request(req, closed)
+    })
+}
+
+/// Reports a thread's end (normal or panic) on the daemon's exit channel.
+struct ExitGuard(mpsc::Sender<&'static str>, &'static str);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(self.1);
+    }
 }
 
 pub struct DaemonHandle {
@@ -497,6 +631,8 @@ pub struct DaemonHandle {
     stop: Arc<AtomicBool>,
     video: Option<JoinHandle<anyhow::Result<()>>>,
     control: Option<JoinHandle<()>>,
+    /// Names of threads that ended ("video", "control").
+    exited: Receiver<&'static str>,
     mdns: Option<mdns_sd::ServiceDaemon>,
 }
 
@@ -522,17 +658,27 @@ impl DaemonHandle {
         }
     }
 
-    /// Block until the video thread ends (only on error: the device or the
-    /// socket failed).
+    /// Ask the daemon (see [`DaemonSender::request`]).
+    pub fn request(&self, req: StatusRequest) -> StatusReply {
+        self.sender().request(req, None)
+    }
+
+    /// Block until the video or the control thread ends (only on error: the
+    /// device or the socket failed, or a thread panicked), then stop the
+    /// rest. Always an error, so a supervisor restarts the daemon.
     pub fn wait(mut self) -> anyhow::Result<()> {
-        let r = match self.video.take() {
-            Some(v) => v
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("video thread panicked"))),
-            None => Ok(()),
-        };
+        let first = self.exited.recv().unwrap_or("control");
+        self.stop.store(true, Ordering::SeqCst);
+        let video = self.video.take().map(|v| {
+            v.join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("video thread panicked")))
+        });
         self.stop_all();
-        r
+        match (first, video) {
+            (_, Some(Err(e))) => Err(e),
+            ("video", _) => Err(anyhow::anyhow!("video thread ended")),
+            _ => Err(anyhow::anyhow!("control thread ended unexpectedly")),
+        }
     }
 
     pub fn shutdown(mut self) {
@@ -721,8 +867,13 @@ fn log_stats(r: &VideoReport, suffix: &str) {
 /// Opens a session on its own thread. The handle reaches the control thread
 /// before any of the session's events, so a `Send` triggered by
 /// `Authenticated` always finds it.
-fn spawn_connect(gen: u64, addr: SocketAddr, pairing: Option<Pairing>, tx: SyncSender<ShellInput>) {
-    let r = thread::Builder::new()
+fn spawn_connect(
+    gen: u64,
+    addr: SocketAddr,
+    pairing: Option<Pairing>,
+    tx: SyncSender<ShellInput>,
+) -> io::Result<()> {
+    thread::Builder::new()
         .name("control-connect".into())
         .spawn(move || {
             let creds = pairing
@@ -751,49 +902,310 @@ fn spawn_connect(gen: u64, addr: SocketAddr, pairing: Option<Pairing>, tx: SyncS
                     for ev in erx.try_iter() {
                         let _ = tx.send(ShellInput::Session(gen, ev));
                     }
-                    // A rejection was reported as AuthRejected above.
+                    // A rejection was reported as AuthRejected above. A
+                    // failure after Authenticated is a lost session to the core.
                     if e.kind() != io::ErrorKind::PermissionDenied {
                         let _ = tx.send(ShellInput::ConnectFailed(gen, e.to_string()));
                     }
                 }
             }
+        })
+        .map(drop)
+}
+
+/// The pairing in progress (at most one).
+struct PairJob {
+    id: u64,
+    code_tx: CodeTx,
+}
+
+/// Runs one pairing: `pair_begin`, wait for the code, `confirm`, save.
+struct PairWorker {
+    job: u64,
+    addr: SocketAddr,
+    pc_id: String,
+    /// The phone the user chose (`--phone`), checked against its `hello`.
+    want_phone: Option<String>,
+    pairing_path: PathBuf,
+    /// The client's `Pair` request.
+    reply: mpsc::Sender<StatusReply>,
+    closed: Option<Receiver<()>>,
+    code_rx: Receiver<(String, mpsc::Sender<StatusReply>)>,
+    tx: SyncSender<ShellInput>,
+}
+
+fn error(msg: impl Into<String>) -> StatusReply {
+    StatusReply::Error { msg: msg.into() }
+}
+
+impl PairWorker {
+    fn run(self) {
+        let paired = self.pair();
+        let _ = self.tx.send(ShellInput::PairEnded {
+            job: self.job,
+            paired,
         });
-    if let Err(e) = r {
-        warn!("cannot spawn the connect thread: {e}");
+    }
+
+    fn client_left(&self) -> bool {
+        self.closed
+            .as_ref()
+            .is_some_and(|c| matches!(c.try_recv(), Err(mpsc::TryRecvError::Disconnected)))
+    }
+
+    fn pair(&self) -> Option<(Pairing, mpsc::Sender<StatusReply>)> {
+        let pip = match pair_begin(self.addr, &self.pc_id, &hostname()) {
+            Ok(p) => p,
+            Err(e) => {
+                info!("pairing failed: {e:#}");
+                let _ = self.reply.send(error(format!("{e:#}")));
+                return None;
+            }
+        };
+        if let Some(want) = &self.want_phone {
+            if !pip.phone_id().eq_ignore_ascii_case(want) {
+                let _ = self.reply.send(error(format!(
+                    "the phone at {} is {}, not {want}",
+                    self.addr.ip(),
+                    pip.phone_id()
+                )));
+                return None; // dropping `pip` sends pair_abort
+            }
+        }
+        info!(
+            "pairing with {} ({}): waiting for the code",
+            pip.phone_name(),
+            pip.phone_id()
+        );
+        if self.reply.send(StatusReply::AwaitingCode).is_err() {
+            return None;
+        }
+        let deadline = Instant::now() + PAIR_CODE_WAIT;
+        let (code, reply) = loop {
+            match self.code_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(c) => break c,
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.client_left() {
+                        info!("pairing abandoned: the client left");
+                        return None;
+                    }
+                    if Instant::now() >= deadline {
+                        info!("no code within {PAIR_CODE_WAIT:?}; pairing dropped");
+                        return None;
+                    }
+                }
+            }
+        };
+        match pip.confirm(&code) {
+            Ok(p) => match save_pairing(&self.pairing_path, &p) {
+                Ok(()) => Some((p, reply)),
+                Err(e) => {
+                    warn!("pairing succeeded but was not saved: {e:#}");
+                    let _ = reply.send(error(format!("pairing not saved: {e:#}")));
+                    None
+                }
+            },
+            Err(e) => {
+                info!("pairing failed: {e:#}");
+                let msg = if e.to_string() == "code mismatch" {
+                    "code mismatch — pairing aborted".to_string()
+                } else {
+                    format!("{e:#}")
+                };
+                let _ = reply.send(error(msg));
+                None
+            }
+        }
     }
 }
 
-fn control_loop(
-    mut core: DaemonCore,
-    rx: Receiver<ShellInput>,
+/// The control thread's state around the core.
+struct Shell {
+    core: DaemonCore,
+    session: Option<SessionHandle>,
+    /// Attempt counter: events from an older attempt are stale.
+    gen: u64,
     tx: SyncSender<ShellInput>,
     allow_tx: mpsc::Sender<Option<IpAddr>>,
-) {
-    let mut session: Option<SessionHandle> = None;
-    // Attempt counter: events from an older attempt are stale.
-    let mut gen = 0u64;
+    pairing_path: PathBuf,
+    pair_job: Option<PairJob>,
+    jobs: u64,
+}
+
+impl Shell {
+    fn request(
+        &mut self,
+        req: StatusRequest,
+        reply: mpsc::Sender<StatusReply>,
+        closed: Option<Receiver<()>>,
+        now: Instant,
+    ) -> Vec<Action> {
+        match req {
+            StatusRequest::Pair { phone_id } => {
+                // On success the worker answers (AwaitingCode or an error).
+                if let Some(r) = self.start_pairing(phone_id, reply.clone(), closed) {
+                    let _ = reply.send(r);
+                }
+                Vec::new()
+            }
+            StatusRequest::PairCode { code } => {
+                match &self.pair_job {
+                    None => {
+                        let _ = reply.send(error("no pairing in progress; run `phonecam pair`"));
+                    }
+                    Some(j) => {
+                        if let Err(mpsc::SendError((_, reply))) = j.code_tx.send((code, reply)) {
+                            let _ = reply.send(error("the pairing is over; start again"));
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            StatusRequest::Forget => match fs::remove_file(&self.pairing_path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    let _ = reply.send(error(format!(
+                        "cannot delete {}: {e}",
+                        self.pairing_path.display()
+                    )));
+                    Vec::new()
+                }
+                _ => {
+                    info!("pairing forgotten");
+                    self.core
+                        .handle(DaemonInput::Status(StatusRequest::Forget, reply), now)
+                }
+            },
+            req => self.core.handle(DaemonInput::Status(req, reply), now),
+        }
+    }
+
+    /// Start a pairing worker, which then answers the request itself.
+    /// `Some` is the reply when no worker was started.
+    fn start_pairing(
+        &mut self,
+        phone_id: Option<String>,
+        reply: mpsc::Sender<StatusReply>,
+        closed: Option<Receiver<()>>,
+    ) -> Option<StatusReply> {
+        if self.pair_job.is_some() {
+            return Some(error(
+                "a pairing is already in progress (finish it, or wait 2 minutes)",
+            ));
+        }
+        let addr = match self.core.pair_target(phone_id.as_deref()) {
+            Ok(a) => a,
+            Err(r) => return Some(*r),
+        };
+        self.jobs += 1;
+        let (code_tx, code_rx) = mpsc::channel();
+        let worker = PairWorker {
+            job: self.jobs,
+            addr,
+            pc_id: self
+                .core
+                .pairing()
+                .map_or_else(new_pc_id, |p| p.pc_id.clone()),
+            want_phone: phone_id,
+            pairing_path: self.pairing_path.clone(),
+            reply,
+            closed,
+            code_rx,
+            tx: self.tx.clone(),
+        };
+        info!("pairing: contacting {addr}");
+        match thread::Builder::new()
+            .name("pair".into())
+            .spawn(move || worker.run())
+        {
+            Ok(_) => {
+                self.pair_job = Some(PairJob {
+                    id: self.jobs,
+                    code_tx,
+                });
+                None
+            }
+            Err(e) => Some(error(format!("cannot start pairing: {e}"))),
+        }
+    }
+
+    fn apply(&mut self, acts: Vec<Action>, now: Instant) {
+        let mut queue = VecDeque::from(acts);
+        while let Some(a) = queue.pop_front() {
+            match a {
+                Action::Connect(addr) => {
+                    self.gen += 1;
+                    self.session = None;
+                    debug!("connecting to {addr}");
+                    let r = spawn_connect(
+                        self.gen,
+                        addr,
+                        self.core.pairing().cloned(),
+                        self.tx.clone(),
+                    );
+                    if let Err(e) = r {
+                        warn!("cannot spawn the connect thread: {e}");
+                        // No thread will report back: tell the core now.
+                        queue.extend(
+                            self.core
+                                .handle(DaemonInput::ConnectFailed(e.to_string()), now),
+                        );
+                    }
+                }
+                Action::Send(m) => match &self.session {
+                    Some(s) => {
+                        info!("-> phone: {m:?}");
+                        if let Err(e) = s.send(m) {
+                            // The reader notices the dead socket and reports Closed.
+                            warn!("control send failed: {e}");
+                        }
+                    }
+                    None => warn!("no session; dropping {m:?}"),
+                },
+                Action::CloseSession => {
+                    self.gen += 1;
+                    self.session = None;
+                }
+                Action::AllowSource(ip) => {
+                    match ip {
+                        Some(ip) => info!("accepting RTP from {ip}"),
+                        None => info!("accepting no RTP (no authenticated phone)"),
+                    }
+                    let _ = self.allow_tx.send(ip);
+                }
+                Action::ResetRtpClock => debug!("new stream: RTP clock reset"),
+            }
+        }
+    }
+}
+
+fn control_loop(mut sh: Shell, rx: Receiver<ShellInput>) {
     let mut last_conn = "";
     loop {
         let input = rx.recv_timeout(TICK);
         let now = Instant::now();
         let acts = match input {
             Ok(ShellInput::Core(DaemonInput::Video(r))) => {
-                let a = core.handle(DaemonInput::Video(r), now);
-                log_stats(&r, &core.log_suffix());
+                let a = sh.core.handle(DaemonInput::Video(r), now);
+                log_stats(&r, &sh.core.log_suffix());
                 a
             }
-            Ok(ShellInput::Core(i)) => core.handle(i, now),
+            Ok(ShellInput::Core(DaemonInput::Status(req, reply))) => {
+                sh.request(req, reply, None, now)
+            }
+            Ok(ShellInput::Request(req, reply, closed)) => sh.request(req, reply, closed, now),
+            Ok(ShellInput::Core(i)) => sh.core.handle(i, now),
             Ok(ShellInput::SessionUp(g, h)) => {
-                if g == gen {
-                    session = Some(h);
+                if g == sh.gen {
+                    sh.session = Some(h);
                 }
                 Vec::new()
             }
-            Ok(ShellInput::Session(g, ev)) if g == gen => {
+            Ok(ShellInput::Session(g, ev)) if g == sh.gen => {
                 match &ev {
                     SessionEvent::Closed(why) => {
                         info!("control session closed: {why}");
-                        session = None;
+                        sh.session = None;
                     }
                     SessionEvent::AuthRejected => {
                         warn!("the phone rejected our credentials (re-pair with `phonecam pair`)")
@@ -805,49 +1217,33 @@ fn control_loop(
                     SessionEvent::PhoneError(m) => warn!("phone error: {m}"),
                     _ => {}
                 }
-                core.handle(DaemonInput::Session(ev), now)
+                sh.core.handle(DaemonInput::Session(ev), now)
             }
-            Ok(ShellInput::ConnectFailed(g, e)) if g == gen => {
+            Ok(ShellInput::ConnectFailed(g, e)) if g == sh.gen => {
                 info!("cannot reach the phone: {e}");
-                core.handle(DaemonInput::ConnectFailed(e), now)
+                sh.core.handle(DaemonInput::ConnectFailed(e), now)
             }
             Ok(ShellInput::Session(..) | ShellInput::ConnectFailed(..)) => Vec::new(),
-            Ok(ShellInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => core.tick(now),
-        };
-        for a in acts {
-            match a {
-                Action::Connect(addr) => {
-                    gen += 1;
-                    session = None;
-                    debug!("connecting to {addr}");
-                    spawn_connect(gen, addr, core.pairing().cloned(), tx.clone());
+            Ok(ShellInput::PairEnded { job, paired }) => {
+                if sh.pair_job.as_ref().is_some_and(|j| j.id == job) {
+                    sh.pair_job = None;
                 }
-                Action::Send(m) => match &session {
-                    Some(s) => {
-                        info!("-> phone: {m:?}");
-                        if let Err(e) = s.send(m) {
-                            // The reader notices the dead socket and reports Closed.
-                            warn!("control send failed: {e}");
-                        }
+                match paired {
+                    Some((p, reply)) => {
+                        info!("paired with {} ({})", p.phone_name, p.phone_id);
+                        let name = p.phone_name.clone();
+                        let acts = sh.core.set_pairing(Some(p), now);
+                        let _ = reply.send(StatusReply::Paired { phone_name: name });
+                        acts
                     }
-                    None => warn!("no session; dropping {m:?}"),
-                },
-                Action::CloseSession => {
-                    gen += 1;
-                    session = None;
+                    None => Vec::new(),
                 }
-                Action::AllowSource(ip) => {
-                    match ip {
-                        Some(ip) => info!("accepting RTP from {ip}"),
-                        None => info!("accepting no RTP (no authenticated phone)"),
-                    }
-                    let _ = allow_tx.send(ip);
-                }
-                Action::ResetRtpClock => debug!("new stream: RTP clock reset"),
             }
-        }
-        let c = core.connection();
+            Ok(ShellInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => sh.core.tick(now),
+        };
+        sh.apply(acts, now);
+        let c = sh.core.connection();
         if c != last_conn {
             info!("phone connection: {c}");
             last_conn = c;
@@ -876,6 +1272,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
     );
     let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE);
     let (allow_tx, allow_rx) = mpsc::channel();
+    let (exit_tx, exited) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
 
     let mdns = if cfg.phone_override.is_some() {
@@ -910,31 +1307,67 @@ pub fn spawn<S: FrameSink + Send + 'static>(
 
     let video = {
         let (stop, tx) = (stop.clone(), tx.clone());
+        let guard = ExitGuard(exit_tx.clone(), "video");
         thread::Builder::new().name("video".into()).spawn(move || {
+            let _guard = guard;
             let pipeline = Pipeline::new(pipeline_cfg, sink)?;
             video_loop(sock, pipeline, &stop, &tx, &allow_rx)
         })?
     };
-    let core = DaemonCore::new(cfg, pairing);
+    let shell = Shell {
+        pairing_path: cfg.pairing_path.clone(),
+        core: DaemonCore::new(cfg, pairing),
+        session: None,
+        gen: 0,
+        tx: tx.clone(),
+        allow_tx,
+        pair_job: None,
+        jobs: 0,
+    };
     let control = {
-        let tx = tx.clone();
+        let guard = ExitGuard(exit_tx, "control");
         thread::Builder::new()
             .name("control".into())
-            .spawn(move || control_loop(core, rx, tx, allow_tx))?
+            .spawn(move || {
+                let _guard = guard;
+                control_loop(shell, rx)
+            })?
     };
     Ok(DaemonHandle {
         tx,
         stop,
         video: Some(video),
         control: Some(control),
+        exited,
         mdns,
     })
 }
 
+/// The stored pairing, or `None` (run unpaired) when it is missing, corrupt
+/// or unreadable: a bad file must not stop the daemon, `phonecam pair`
+/// replaces it.
+pub fn load_pairing_or_unpaired(path: &Path) -> Option<Pairing> {
+    match load_pairing(path) {
+        Ok(Some(p)) => match p.secret() {
+            Ok(_) => Some(p),
+            Err(e) => {
+                warn!("ignoring {}: {e:#}; running unpaired", path.display());
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(e) => {
+            warn!("ignoring {}: {e:#}; running unpaired", path.display());
+            None
+        }
+    }
+}
+
 /// The `phonecam daemon` entry point: write to the v4l2loopback `device`,
-/// watch its consumers, and run until the device or socket fails.
+/// watch its consumers, serve the status socket, and run until the device or
+/// socket fails.
 pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
-    let pairing = load_pairing(&cfg.pairing_path)?;
+    let pairing = load_pairing_or_unpaired(&cfg.pairing_path);
     match &pairing {
         Some(p) => info!("paired with {} ({})", p.phone_name, p.phone_id),
         None => info!("not paired; run `phonecam pair` (writing placeholders meanwhile)"),
@@ -949,6 +1382,9 @@ pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
     let log_usage = cfg.log_usage;
     info!("writing to {}", device.display());
     let handle = spawn(cfg, pairing, sink)?;
+    let sock_path = status::socket_path();
+    let _server = serve_status(&sock_path, handle.sender())?;
+    info!("status socket: {}", sock_path.display());
     let input = handle.sender();
     thread::Builder::new().name("usage".into()).spawn(move || {
         let r = watch_client_usage(&usage_dev, |n| {

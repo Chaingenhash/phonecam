@@ -26,19 +26,82 @@ Expected:
 
 ### Firewall
 
-Only needed if ufw is enabled (`sudo ufw status` says `active`): allow the stream in from your LAN, adjusting the subnet to yours.
+Only needed if ufw is enabled (`sudo ufw status` says `active`): allow the stream in from your LAN, and mDNS replies so the daemon can find the phone. Adjust the subnet to yours.
 
 ```bash
 sudo ufw allow from 192.168.1.0/24 to any port 5004 proto udp comment phonecam
+sudo ufw allow from 192.168.1.0/24 to any port 5353 proto udp comment phonecam-mdns
 ```
 
-## Running the receiver
+## Installing the receiver
+
+```bash
+cargo install --path receiver          # installs ~/.cargo/bin/phonecam
+mkdir -p ~/.config/systemd/user
+cp packaging/systemd/phonecam.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now phonecam
+```
+
+The daemon runs in the background: it finds the paired phone on the network (mDNS), and the phone's camera runs only while an application uses the "Phone Camera" device (it stops 10 s after the last one leaves). Logs: `journalctl --user -u phonecam -f`. After `cargo install` of a new version, `systemctl --user restart phonecam`.
+
+### Pairing
+
+Once per phone/PC pair:
+
+1. Open **phonecam** on the phone and tap **Pair new PC**. The phone shows a 6-digit code (pairing mode lasts 2 minutes).
+2. On the PC run `phonecam pair`. The daemon contacts the phone and asks for the code:
+   ```
+   Enter the 6-digit code shown on the phone: 123456
+   Paired with Redmi Note 11.
+   ```
+   If several phones are in pairing mode, `phonecam pair` lists them; run it again with `--phone <ID>`.
+3. Done: the daemon switches to the new pairing at once (no restart).
+
+A wrong code aborts the pairing; start again from step 1. `phonecam forget` deletes the pairing (`~/.config/phonecam/pairing.json`).
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `phonecam daemon` | the receiver (run by the systemd unit) |
+| `phonecam pair [--phone ID]` | pair with a phone |
+| `phonecam status [--json]` | phone, connection, consumer, latency, loss, phone stats |
+| `phonecam forget` | forget the paired phone |
+| `phonecam start` | ask the phone to stream now (after it stopped on an error) |
+
+The client commands talk to the daemon over `$XDG_RUNTIME_DIR/phonecam.sock`; if the daemon is not running they say so (`systemctl --user start phonecam`).
+
+```
+$ phonecam status
+phone:    Redmi Note 11 (192.168.1.83)  paired, connected, rtt 4 ms
+consumer: active — streaming 1280x720@30
+latency:  p50 78 ms  p95 104 ms  max 131 ms   (capture → device)
+network:  loss 0.0%  frames dropped 0  phone send-queue drops 0
+phone:    30.0 fps  4012 kbps  battery 31 °C
+```
+
+### Configuration
+
+Optional, `~/.config/phonecam/config.toml`:
+
+```toml
+width = 1280            # output size (the phone is asked for the same)
+height = 720
+grace_s = 10            # keep streaming this long after the last consumer
+phone = "192.168.1.83"  # skip mDNS and connect here ("ip" or "ip:port")
+control_port = 5005     # port used with a bare `phone = "ip"`
+```
+
+If the phone is never found (mDNS blocked by the network or the firewall), set `phone` to its IP address. Restart the daemon after editing.
+
+### Running by hand
 
 ```bash
 cd receiver && cargo run --release -- daemon --device /dev/video10 --port 5004
 ```
 
-Flags:
+Flags (they override the config file):
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -47,10 +110,9 @@ Flags:
 | `--bind` | `0.0.0.0` | address to bind |
 | `--width` | `1280` | frame width (even, up to 4096) |
 | `--height` | `720` | frame height (even, up to 4096) |
+| `--watch-usage` | off | log every consumer start/stop at info level |
 
-**The phone's resolution and the receiver's must match.** The app sends 720p (1280x720) or 1080p (1920x1080); for 1080p run the receiver with `daemon --width 1920 --height 1080`. Frames of a different size are not shown (the device keeps the placeholder).
-
-Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone connects, the device shows a placeholder image. During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
+Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone streams, the device shows a placeholder image. During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
 
 ## Android app
 

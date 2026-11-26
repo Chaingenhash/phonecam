@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use phonecam::cli;
 use phonecam::config::{config_path, load_config, pairing_path, Config};
 use phonecam::daemon::{self, DaemonConfig};
+use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
 
 /// Largest frame side accepted on the command line.
 const MAX_DIMENSION: u32 = 4096;
@@ -29,6 +31,22 @@ struct Cli {
 enum Command {
     /// Receive a phone camera stream and expose it as a webcam.
     Daemon(Args),
+    /// Pair with a phone (press "Pair new PC" in the phone app first).
+    Pair {
+        /// The phone's id, when several phones are in pairing range.
+        #[arg(long)]
+        phone: Option<String>,
+    },
+    /// Show the running daemon's state.
+    Status {
+        /// Print the raw JSON snapshot.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget the paired phone.
+    Forget,
+    /// Ask the phone to start streaming now (e.g. after it stopped on an error).
+    Start,
 }
 
 #[derive(clap::Args)]
@@ -94,13 +112,65 @@ fn daemon_config(
     })
 }
 
+/// A request whose only good answer is `Ok`.
+fn simple(client: &mut StatusClient, req: StatusRequest, done: &str) -> anyhow::Result<()> {
+    match client.request(&req)? {
+        StatusReply::Ok => {
+            println!("{done}");
+            Ok(())
+        }
+        StatusReply::Error { msg } => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
+    }
+}
+
+fn client_command(cmd: Command) -> anyhow::Result<()> {
+    let mut client = StatusClient::connect(&socket_path())?;
+    match cmd {
+        Command::Daemon(_) => unreachable!("not a client command"),
+        Command::Pair { phone } => {
+            let stdin = std::io::stdin();
+            cli::pair(
+                &mut client,
+                phone,
+                &mut stdin.lock(),
+                &mut std::io::stdout(),
+            )
+        }
+        Command::Status { json } => match client.request(&StatusRequest::Status)? {
+            StatusReply::Status(s) if json => {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+                Ok(())
+            }
+            StatusReply::Status(s) => {
+                print!("{}", cli::format_status(&s));
+                Ok(())
+            }
+            StatusReply::Error { msg } => anyhow::bail!("{msg}"),
+            other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
+        },
+        Command::Forget => simple(&mut client, StatusRequest::Forget, "Pairing forgotten."),
+        Command::Start => simple(&mut client, StatusRequest::Start, "Start requested."),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     match Cli::parse().command {
         Command::Daemon(args) => {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                .init();
             let config = load_config(&config_path()?)?;
             let cfg = daemon_config(&args, &config, &pairing_path()?)?;
             daemon::run(cfg, &args.device)
+        }
+        cmd => {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+                .init();
+            if let Err(e) = client_command(cmd) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
         }
     }
 }
@@ -122,7 +192,9 @@ mod tests {
     fn args(argv: &[&str]) -> Args {
         let mut v = vec!["r", "daemon"];
         v.extend_from_slice(argv);
-        let Command::Daemon(a) = Cli::try_parse_from(v).unwrap().command;
+        let Command::Daemon(a) = Cli::try_parse_from(v).unwrap().command else {
+            panic!("not daemon")
+        };
         a
     }
 
@@ -133,6 +205,25 @@ mod tests {
         assert!(Cli::try_parse_from(["r", "daemon", "--width", "8192"]).is_err());
         let a = args(&["--width", "1920", "--height", "1080"]);
         assert_eq!((a.width, a.height), (Some(1920), Some(1080)));
+    }
+
+    #[test]
+    fn client_subcommands_parse() {
+        let c = |v: &[&str]| Cli::try_parse_from(v).unwrap().command;
+        assert!(matches!(c(&["r", "pair"]), Command::Pair { phone: None }));
+        assert!(
+            matches!(c(&["r", "pair", "--phone", "ab"]), Command::Pair { phone: Some(p) } if p == "ab")
+        );
+        assert!(matches!(
+            c(&["r", "status"]),
+            Command::Status { json: false }
+        ));
+        assert!(matches!(
+            c(&["r", "status", "--json"]),
+            Command::Status { json: true }
+        ));
+        assert!(matches!(c(&["r", "forget"]), Command::Forget));
+        assert!(matches!(c(&["r", "start"]), Command::Start));
     }
 
     #[test]

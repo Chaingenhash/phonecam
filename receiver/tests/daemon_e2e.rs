@@ -505,8 +505,146 @@ fn status_requests() {
     assert_eq!(st.phone_kbps, Some(4012));
     assert_eq!(st.phone_dropped_aus, Some(3));
     assert_eq!(st.battery_c, Some(31.0));
-    c.handle(DaemonInput::Status(StatusRequest::Forget, tx), t0);
-    assert!(matches!(rx.recv().unwrap(), StatusReply::Error { .. }));
+    c.handle(DaemonInput::Status(StatusRequest::Start, tx), t0);
+    assert_eq!(rx.recv().unwrap(), StatusReply::Ok);
+}
+
+#[test]
+fn forget_drops_the_session_and_unpairs() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    c.handle(DaemonInput::Usage(1), t0);
+    let (tx, rx) = mpsc::channel();
+    let acts = c.handle(DaemonInput::Status(StatusRequest::Forget, tx), t0);
+    assert_eq!(rx.recv().unwrap(), StatusReply::Ok);
+    assert!(acts.contains(&Action::CloseSession), "{acts:?}");
+    assert!(acts.contains(&Action::AllowSource(None)), "{acts:?}");
+    assert!(c.pairing().is_none());
+    let st = status(&c);
+    assert_eq!(st.connection, "unpaired");
+    assert!(!st.paired && !st.streaming);
+    // Never reconnects while unpaired.
+    assert!(connects(&c.tick(t0 + s(60))).is_empty());
+}
+
+#[test]
+fn new_pairing_takes_effect_without_restart() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    let mut p = pairing();
+    p.phone_name = "Pixel".into();
+    p.phone_id = OTHER_ID.into();
+    c.handle(
+        DaemonInput::Endpoint(endpoint(OTHER_ID, "192.168.1.90:5005")),
+        t0,
+    );
+    let acts = c.set_pairing(Some(p.clone()), t0);
+    // The old session goes, and the new phone is contacted at once.
+    assert!(acts.contains(&Action::CloseSession), "{acts:?}");
+    assert_eq!(connects(&acts), vec![addr("192.168.1.90:5005")]);
+    assert_eq!(c.pairing(), Some(&p));
+    assert_eq!(status(&c).connection, "connecting");
+    assert_eq!(status(&c).phone.as_deref(), Some("Pixel"));
+
+    // From unpaired: no session to close.
+    let (mut c, t0) = core(None);
+    c.handle(
+        DaemonInput::Endpoint(endpoint(PHONE_ID, "192.168.1.83:5005")),
+        t0,
+    );
+    let acts = c.set_pairing(Some(pairing()), t0);
+    assert!(!acts.contains(&Action::CloseSession), "{acts:?}");
+    assert_eq!(connects(&acts), vec![addr("192.168.1.83:5005")]);
+}
+
+#[allow(clippy::result_large_err)] // test helper: compare by value
+fn target(c: &DaemonCore, id: Option<&str>) -> Result<SocketAddr, StatusReply> {
+    c.pair_target(id).map_err(|e| *e)
+}
+
+#[test]
+fn pair_target_choice() {
+    let none = "no phone found on the network; open the app and tap Pair new PC";
+    let (mut c, t0) = core(None);
+    assert_eq!(
+        target(&c, None),
+        Err(StatusReply::Error { msg: none.into() })
+    );
+    c.handle(
+        DaemonInput::Endpoint(endpoint(PHONE_ID, "192.168.1.83:5005")),
+        t0,
+    );
+    assert_eq!(target(&c, None), Ok(addr("192.168.1.83:5005")));
+    let mut other = endpoint(OTHER_ID, "192.168.1.90:5005");
+    other.name = "Pixel".into();
+    c.handle(DaemonInput::Endpoint(other), t0);
+    // Several: the caller must choose.
+    match target(&c, None) {
+        Err(StatusReply::Phones { mut phones }) => {
+            phones.sort();
+            assert_eq!(
+                phones,
+                vec![
+                    (
+                        PHONE_ID.into(),
+                        "Redmi Note 11".into(),
+                        "192.168.1.83".into()
+                    ),
+                    (OTHER_ID.into(), "Pixel".into(), "192.168.1.90".into()),
+                ]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(target(&c, Some(OTHER_ID)), Ok(addr("192.168.1.90:5005")));
+    assert!(matches!(
+        target(&c, Some("ab".repeat(16).as_str())),
+        Err(StatusReply::Error { .. })
+    ));
+
+    // The config override wins (mDNS is off then).
+    let o = addr("10.0.0.2:5005");
+    let mut c = DaemonCore::with_clock(
+        DaemonConfig {
+            phone_override: Some(o),
+            ..cfg()
+        },
+        None,
+        t0,
+        BASE_US,
+    );
+    assert_eq!(target(&c, None), Ok(o));
+    assert_eq!(target(&c, Some(PHONE_ID)), Ok(o));
+    c.handle(
+        DaemonInput::Endpoint(endpoint(OTHER_ID, "192.168.1.90:5005")),
+        t0,
+    );
+    assert_eq!(target(&c, None), Ok(o));
+}
+
+#[test]
+fn connect_failure_after_auth_does_not_wedge() {
+    // connect_session reported Authenticated, then failed (e.g. no thread for
+    // the reader): no Closed will follow, only ConnectFailed.
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    assert_eq!(status(&c).connection, "connected");
+    c.handle(DaemonInput::ConnectFailed("cannot spawn".into()), t0);
+    assert_eq!(status(&c).connection, "searching");
+    assert_eq!(
+        connects(&c.tick(t0 + s(1))),
+        vec![addr("192.168.1.83:5005")]
+    );
+}
+
+#[test]
+fn unreadable_pairing_runs_unpaired() {
+    let dir = std::env::temp_dir().join(format!("phonecam-d-{}-corrupt", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("pairing.json");
+    assert!(daemon::load_pairing_or_unpaired(&p).is_none());
+    std::fs::write(&p, "not json").unwrap();
+    assert!(daemon::load_pairing_or_unpaired(&p).is_none());
+    phonecam::control::pairing::save_pairing(&p, &pairing()).unwrap();
+    assert_eq!(daemon::load_pairing_or_unpaired(&p), Some(pairing()));
 }
 
 // --- I/O: the real threads against a fake phone, with an in-memory sink. ---
@@ -618,4 +756,27 @@ fn daemon_threads_drive_a_fake_phone() {
     assert!(phone.wait_received(s(4), |m| *m == Msg::Stop));
     assert!(wait_until(s(3), || !phone.streaming()));
     d.shutdown();
+}
+
+struct FailingSink;
+
+impl FrameSink for FailingSink {
+    fn write_frame(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("device gone"))
+    }
+}
+
+#[test]
+fn wait_returns_when_the_video_thread_fails() {
+    let cf = DaemonConfig {
+        udp_port: free_udp_port(),
+        phone_override: Some(addr("127.0.0.1:9")),
+        bind: "127.0.0.1".parse().unwrap(),
+        ..cfg()
+    };
+    let d = daemon::spawn(cf, None, FailingSink).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(d.wait()).unwrap());
+    let r = rx.recv_timeout(s(5)).expect("wait() did not return");
+    assert!(format!("{:#}", r.unwrap_err()).contains("device gone"));
 }
