@@ -8,4 +8,7 @@ data class StreamConfig(
     val fps: Int = 30,
     val bitrate: Int = 4_000_000,
     val tuning: CameraTuning = CameraTuning(),
+    val orientation: Boolean = false,
+    val captureWidth: Int? = null,
+    val captureHeight: Int? = null,
 )

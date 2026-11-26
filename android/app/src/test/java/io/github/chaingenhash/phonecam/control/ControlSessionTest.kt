@@ -645,4 +645,45 @@ class ControlSessionTest {
         window.open(t0 + 1)
         assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
     }
+
+    @Test
+    fun startParsesLevelFields() {
+        val s = authed()
+        val m = JSONObject(startMsg.toString())
+            .put("orientation", true).put("capture_width", 1440).put("capture_height", 1080)
+        val a = s.onMessage(m, t0).single() as StartCamera
+        assertTrue(a.orientation)
+        assertEquals(1440, a.captureWidth)
+        assertEquals(1080, a.captureHeight)
+    }
+
+    @Test
+    fun startWithoutLevelFieldsIsUnchanged() {
+        val s = authed()
+        assertEquals(
+            listOf<SessionAction>(StartCamera(1280, 720, 30, 4_000_000, 5004, peer)),
+            s.onMessage(startMsg, t0),
+        )
+        // Wrong types fall back to the defaults, never close the connection.
+        val bad = JSONObject(startMsg.toString())
+            .put("orientation", "yes").put("capture_width", "wide").put("capture_height", -5)
+        assertEquals(
+            listOf<SessionAction>(StartCamera(1280, 720, 30, 4_000_000, 5004, peer)),
+            authed().onMessage(bad, t0),
+        )
+    }
+
+    @Test
+    fun startedCarriesCameraInfo() {
+        val s = authed()
+        s.onMessage(startMsg, t0)
+        val info = CameraInfo(65.2f, 90, 1440, 1080, true)
+        val c = s.onCameraStarted(1, "realtime", info).replies().single().getJSONObject("camera")
+        assertEquals(65.2, c.getDouble("hfov_deg"), 1e-4)
+        assertEquals(90, c.getInt("sensor_orientation"))
+        assertEquals(1440, c.getInt("capture_width"))
+        assertEquals(1080, c.getInt("capture_height"))
+        assertTrue(c.getBoolean("orientation"))
+        assertFalse(s.onCameraStarted(1, "realtime").replies().single().has("camera"))
+    }
 }

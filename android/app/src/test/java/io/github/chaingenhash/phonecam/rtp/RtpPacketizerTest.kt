@@ -2,6 +2,7 @@ package io.github.chaingenhash.phonecam.rtp
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RtpPacketizerTest {
@@ -111,5 +112,38 @@ class RtpPacketizerTest {
         val pkts = RtpPacketizer(ssrc = 1, maxPayload = 3, initialSeq = 0).packetize(au, 0)
         // 4 body bytes after the NAL header, 1 per FU-A packet.
         assertEquals(4, pkts.size)
+    }
+
+    @Test
+    fun extensionOnEveryPacket() {
+        val au = nalAu(0x65, 2500) // 3 FU-A packets at 1200 - 12
+        val o = shortArrayOf(32767, -2, 300, -32768)
+        val plain = RtpPacketizer(ssrc = 1, initialSeq = 0).packetize(au, 90000)
+        val pkts = RtpPacketizer(ssrc = 1, initialSeq = 0).packetize(au, 90000, o)
+        assertEquals(3, pkts.size)
+        val rebuilt = java.io.ByteArrayOutputStream()
+        pkts.forEachIndexed { i, p ->
+            assertEquals(0x90, u8(p, 0))
+            assertEquals(if (i == 2) 0xE0 else 0x60, u8(p, 1))
+            assertEquals(i, seq(p))
+            assertEquals(
+                listOf(0xBE, 0xDE, 0, 3, 0x17, 0x7F, 0xFF, 0xFF, 0xFE, 0x01, 0x2C, 0x80, 0x00, 0, 0, 0),
+                (12 until 28).map { u8(p, it) },
+            )
+            assertTrue(p.size <= plain[0].size) // the extension comes out of the payload budget
+            rebuilt.write(p, 28 + 2, p.size - 28 - 2)
+        }
+        val orig = nalAu(0x65, 2500)
+        assertArrayEquals(orig.copyOfRange(5, orig.size), rebuilt.toByteArray())
+    }
+
+    @Test
+    fun noExtensionWithoutOrientation() {
+        val au = nalAu(0x65, 2500) + nalAu(0x41, 20)
+        val a = RtpPacketizer(ssrc = 9, initialSeq = 5).packetize(au, 1234)
+        val b = RtpPacketizer(ssrc = 9, initialSeq = 5).packetize(au, 1234, null)
+        assertEquals(a.size, b.size)
+        a.indices.forEach { assertArrayEquals(a[it], b[it]) }
+        assertEquals(0x80, u8(a[0], 0))
     }
 }

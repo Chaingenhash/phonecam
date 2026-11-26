@@ -27,6 +27,11 @@ sealed interface SessionAction {
         val peerIp: String,
         /** Image quality; part of equality, so a changed setting restarts the stream. */
         val tuning: CameraTuning = CameraTuning(),
+        /** The PC wants an orientation extension on every packet (horizon lock). */
+        val orientation: Boolean = false,
+        /** Camera capture size when it differs from [width]x[height]; null = capture at that size. */
+        val captureWidth: Int? = null,
+        val captureHeight: Int? = null,
     ) : SessionAction
 
     data object StopCamera : SessionAction
@@ -55,8 +60,22 @@ class StoredPairing(val pcId: String, val pcName: String, val secret: ByteArray)
     override fun toString() = "StoredPairing(pcId=$pcId, pcName=$pcName)"
 }
 
+/** What the PC needs to know about the running camera, sent in `started.camera`. */
+data class CameraInfo(
+    val hfovDeg: Float,
+    val sensorOrientation: Int,
+    val captureWidth: Int,
+    val captureHeight: Int,
+    val orientation: Boolean,
+)
+
 /** The camera as the service last reported it; [start] is null if its parameters are unknown. */
-data class CameraState(val start: SessionAction.StartCamera?, val ssrc: Int, val clock: String)
+data class CameraState(
+    val start: SessionAction.StartCamera?,
+    val ssrc: Int,
+    val clock: String,
+    val info: CameraInfo? = null,
+)
 
 /**
  * Pairing mode ("Pair new PC"): open for [DURATION_MS], closed early by a
@@ -249,9 +268,9 @@ class ControlSession(
     }
 
     /** The camera is running; announces `started` to an authenticated PC. */
-    fun onCameraStarted(ssrc: Int, clock: String): List<SessionAction> {
-        camera = CameraState(lastRequested, ssrc, clock)
-        return ifAuthed { started(ssrc, clock) }
+    fun onCameraStarted(ssrc: Int, clock: String, camera: CameraInfo? = null): List<SessionAction> {
+        this.camera = CameraState(lastRequested, ssrc, clock, camera)
+        return ifAuthed { started(ssrc, clock, camera) }
     }
 
     /** The camera closed; reason `requested`, `error` or `thermal`. */
@@ -314,9 +333,12 @@ class ControlSession(
             ),
         )
         // The phone announces a stream that survived the previous controller.
-        camera?.let { out += SessionAction.Reply(started(it.ssrc, it.clock)) }
+        camera?.let { out += SessionAction.Reply(started(it.ssrc, it.clock, it.info)) }
         return out
     }
+
+    private fun JSONObject.optPositive(k: String): Int? =
+        (opt(k) as? Number)?.toLong()?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
 
     private fun onStart(msg: JSONObject): List<SessionAction> {
         fun positive(k: String, max: Long = Int.MAX_VALUE.toLong()): Int {
@@ -332,6 +354,10 @@ class ControlSession(
             udpPort = positive("udp_port", 65535),
             peerIp = peerIp,
             tuning = CameraTuning.fromJson(msg.optJSONObject("camera")),
+            // Lenient like `camera`: a newer PC's odd value is the default, never a closed connection.
+            orientation = msg.opt("orientation") == true,
+            captureWidth = msg.optPositive("capture_width"),
+            captureHeight = msg.optPositive("capture_height"),
         )
         // Same parameters (and destination) while streaming: no-op, video never stopped.
         if (camera?.start == req) return emptyList()
@@ -390,8 +416,17 @@ class ControlSession(
     private fun abort(): List<SessionAction> =
         listOf(SessionAction.Reply(JSONObject().put("t", "pair_abort"))) + endPairing() + SessionAction.Close
 
-    private fun started(ssrc: Int, clock: String): JSONObject =
-        JSONObject().put("t", "started").put("ssrc", ssrc.toLong() and 0xffffffffL).put("clock", clock)
+    private fun started(ssrc: Int, clock: String, cam: CameraInfo? = null): JSONObject =
+        JSONObject().put("t", "started").put("ssrc", ssrc.toLong() and 0xffffffffL).put("clock", clock).also {
+            if (cam != null) {
+                it.put(
+                    "camera",
+                    JSONObject().put("hfov_deg", cam.hfovDeg.toDouble()).put("sensor_orientation", cam.sensorOrientation)
+                        .put("capture_width", cam.captureWidth).put("capture_height", cam.captureHeight)
+                        .put("orientation", cam.orientation),
+                )
+            }
+        }
 
     private fun reply(m: JSONObject) = listOf(SessionAction.Reply(m))
     private fun close() = listOf(SessionAction.Close)
