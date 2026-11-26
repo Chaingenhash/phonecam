@@ -15,9 +15,10 @@ use phonecam::control::client::SessionEvent;
 use phonecam::control::crypto::Key32;
 use phonecam::control::pairing::Pairing;
 use phonecam::control::proto::{CameraInfo, CameraSettings, EdgeMode, Msg};
-use phonecam::daemon::{self, Action, DaemonConfig, DaemonCore, DaemonInput};
+use phonecam::daemon::{self, Action, DaemonConfig, DaemonCore, DaemonInput, VideoReport};
 use phonecam::discovery::PhoneEndpoint;
 use phonecam::packetize::packetize;
+use phonecam::pipeline::PipelineStats;
 use phonecam::sink::FrameSink;
 use phonecam::status::{StatusReply, StatusRequest, StatusSnapshot};
 
@@ -1196,6 +1197,33 @@ fn started_camera_emits_level_action() {
     let acts = c.handle(started_with(1, Some(cam)), t0 + s(1));
     assert!(acts.contains(&Action::Level(None)), "{acts:?}");
     assert_eq!(status(&c).level.unwrap().state, "off");
+}
+
+fn video_level(state: &'static str, roll_deg: f32, zoom: f32) -> DaemonInput {
+    DaemonInput::Video(VideoReport {
+        stats: PipelineStats {
+            level_state: state,
+            roll_deg,
+            zoom,
+            ..PipelineStats::default()
+        },
+        ..VideoReport::default()
+    })
+}
+
+#[test]
+fn level_status_shows_pipeline_roll_and_zoom() {
+    let (mut c, t0) = core_with(level_cfg(true));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    c.handle(started_with(1, Some(camera_info(true))), t0 + s(1));
+    c.handle(video_level("on", 12.0, 1.18), t0 + s(2));
+    let l = status(&c).level.unwrap();
+    assert_eq!((l.state.as_str(), l.roll_deg, l.zoom), ("on", 12.0, 1.18));
+
+    // The pipeline is not levelling (orientation lapsed): neutral values.
+    c.handle(video_level("no_orientation", 0.0, 1.0), t0 + s(3));
+    let l = status(&c).level.unwrap();
+    assert_eq!((l.roll_deg, l.zoom), (0.0, 1.0));
 }
 
 #[test]

@@ -25,6 +25,34 @@ impl Decoder {
         })
     }
 
+    /// Decodes one AU and, if it yields a picture, hands it to `f` at its own
+    /// size. Ok(Some(r)) = picture produced, Ok(None) = no picture yet,
+    /// Err = decoder error.
+    pub fn decode_frame<R>(
+        &mut self,
+        au: &AccessUnit,
+        f: impl FnOnce(&I420) -> R,
+    ) -> anyhow::Result<Option<R>> {
+        let Some(pic) = self
+            .inner
+            .decode(&au.data)
+            .context("OpenH264 decode failed")?
+        else {
+            return Ok(None);
+        };
+        let (width, height) = pic.dimensions();
+        let (y_stride, uv_stride, _) = pic.strides();
+        Ok(Some(f(&I420 {
+            width,
+            height,
+            y: pic.y(),
+            u: pic.u(),
+            v: pic.v(),
+            y_stride,
+            uv_stride,
+        })))
+    }
+
     /// Decodes one AU and writes YUYV into `out` if a picture of exactly
     /// (width,height) results. Ok(true)=frame written, Ok(false)=no picture
     /// or size mismatch (logged, rate-limited), Err = decoder error.
@@ -38,38 +66,32 @@ impl Decoder {
         height: usize,
         out: &mut [u8],
     ) -> anyhow::Result<bool> {
-        let Some(pic) = self
-            .inner
-            .decode(&au.data)
-            .context("OpenH264 decode failed")?
-        else {
-            return Ok(false);
-        };
-        let (w, h) = pic.dimensions();
-        if (w, h) != (width, height) {
-            let now = Instant::now();
-            if self
-                .last_mismatch_log
-                .is_none_or(|t| now.duration_since(t) >= LOG_INTERVAL)
-            {
-                self.last_mismatch_log = Some(now);
-                log::warn!("decoded picture is {w}x{h}, expected {width}x{height}; dropping");
+        let written = self.decode_frame(au, |pic| {
+            if (pic.width, pic.height) == (width, height) {
+                i420_to_yuyv(pic, out);
+                Ok(())
+            } else {
+                Err((pic.width, pic.height))
             }
-            return Ok(false);
+        })?;
+        match written {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err((w, h))) => {
+                self.log_mismatch(w, h, width, height);
+                Ok(false)
+            }
         }
-        let (y_stride, u_stride, _) = pic.strides();
-        i420_to_yuyv(
-            &I420 {
-                width: w,
-                height: h,
-                y: pic.y(),
-                u: pic.u(),
-                v: pic.v(),
-                y_stride,
-                uv_stride: u_stride,
-            },
-            out,
-        );
-        Ok(true)
+    }
+
+    pub(crate) fn log_mismatch(&mut self, w: usize, h: usize, width: usize, height: usize) {
+        let now = Instant::now();
+        if self
+            .last_mismatch_log
+            .is_none_or(|t| now.duration_since(t) >= LOG_INTERVAL)
+        {
+            self.last_mismatch_log = Some(now);
+            log::warn!("decoded picture is {w}x{h}, expected {width}x{height}; dropping");
+        }
     }
 }

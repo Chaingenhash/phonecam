@@ -49,7 +49,7 @@ use crate::control::proto::{CameraInfo, CameraSettings, Msg};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
-use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats};
+use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats, LEVEL_ON};
 use crate::sink::{watch_client_usage, FrameSink, LoopbackSink};
 use crate::status::{self, StatusReply, StatusRequest, StatusServer, StatusSnapshot};
 
@@ -636,8 +636,9 @@ impl DaemonCore {
         }
     }
 
-    /// `"off"`, `"no_orientation"` or `"on"`. Roll and zoom come from the
-    /// video pipeline (Task 5); until then they read 0 and 1.
+    /// `"off"`, `"no_orientation"` or `"on"`. Roll and zoom are the video
+    /// pipeline's, from its latest report (every [`STATS_EVERY`]), while it
+    /// is levelling; otherwise 0 and 1.
     fn level_status(&self) -> status::LevelStatus {
         let state = if !self.cfg.level.enabled {
             "off"
@@ -646,10 +647,16 @@ impl DaemonCore {
         } else {
             "no_orientation"
         };
+        let (roll_deg, zoom) = match self.video {
+            Some(v) if state == "on" && v.stats.level_state == LEVEL_ON => {
+                (v.stats.roll_deg, v.stats.zoom)
+            }
+            _ => (0.0, 1.0),
+        };
         status::LevelStatus {
             state: state.into(),
-            roll_deg: 0.0,
-            zoom: 1.0,
+            roll_deg,
+            zoom,
         }
     }
 
@@ -995,6 +1002,7 @@ enum VideoCtl {
 fn video_loop<S: FrameSink>(
     sock: UdpSocket,
     mut pipeline: Pipeline<S>,
+    smooth_s: f32,
     stop: &AtomicBool,
     tx: &SyncSender<ShellInput>,
     ctl_rx: &Receiver<VideoCtl>,
@@ -1015,8 +1023,10 @@ fn video_loop<S: FrameSink>(
             match c {
                 VideoCtl::Allow(a) => allowed = a,
                 VideoCtl::Banner(b) => pipeline.set_banner(b),
-                // Task 5 wires this into the pipeline; for now it is only logged.
-                VideoCtl::Level(cam) => debug!("horizon lock camera info: {cam:?}"),
+                VideoCtl::Level(cam) => {
+                    debug!("horizon lock camera info: {cam:?}");
+                    pipeline.set_level(cam, smooth_s);
+                }
             }
         }
         match sock.recv_from(&mut buf) {
@@ -1070,7 +1080,8 @@ fn log_stats(r: &VideoReport, suffix: &str) {
     let s = &r.stats;
     info!(
         "packets={} lost={} frames_emitted={} frames_dropped={} frames_written={} \
-         placeholders={} decode_errors={} garbage={} foreign={} mean_decode_write_ms={:.2} {}",
+         placeholders={} decode_errors={} garbage={} foreign={} mean_decode_write_ms={:.2} \
+         level={} roll={:.1} zoom={:.2} mean_warp_ms={:.2} {}",
         s.depacketizer.packets,
         s.depacketizer.lost,
         s.depacketizer.frames_emitted,
@@ -1081,6 +1092,10 @@ fn log_stats(r: &VideoReport, suffix: &str) {
         s.garbage,
         r.foreign,
         r.mean_decode_write_ms,
+        s.level_state,
+        s.roll_deg,
+        s.zoom,
+        s.mean_warp_ms,
         suffix
     );
 }
@@ -1518,6 +1533,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         idle_after: Duration::from_millis(500),
         stale_after: Duration::from_secs(3),
         placeholder_every: Duration::from_millis(200),
+        level_enabled: cfg.level.enabled,
     };
     info!(
         "listening on {}:{}, {}x{}@{}",
@@ -1560,11 +1576,12 @@ pub fn spawn<S: FrameSink + Send + 'static>(
 
     let video = {
         let (stop, tx) = (stop.clone(), tx.clone());
+        let smooth_s = cfg.level.smooth_s;
         let guard = ExitGuard(exit_tx.clone(), "video");
         thread::Builder::new().name("video".into()).spawn(move || {
             let _guard = guard;
             let pipeline = Pipeline::new(pipeline_cfg, sink)?;
-            video_loop(sock, pipeline, &stop, &tx, &video_rx)
+            video_loop(sock, pipeline, smooth_s, &stop, &tx, &video_rx)
         })?
     };
     let shell = Shell {

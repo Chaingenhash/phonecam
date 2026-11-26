@@ -50,6 +50,7 @@ fn placeholder_ticks_do_not_allocate() {
         idle_after: Duration::from_millis(500),
         stale_after: Duration::from_secs(3),
         placeholder_every: Duration::from_millis(200),
+        level_enabled: false,
     };
     let mut p = Pipeline::new(cfg, SumSink(0)).unwrap();
     let t0 = Instant::now();

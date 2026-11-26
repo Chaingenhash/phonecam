@@ -4,6 +4,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use phonecam::card::{card_yuyv, Banner};
+use phonecam::control::proto::CameraInfo;
 use phonecam::packetize::packetize;
 use phonecam::pipeline::{Pipeline, PipelineConfig};
 use phonecam::sink::FrameSink;
@@ -35,6 +36,14 @@ fn cfg(w: usize, h: usize) -> PipelineConfig {
         idle_after: Duration::from_millis(500),
         stale_after: Duration::from_secs(3),
         placeholder_every: Duration::from_millis(200),
+        level_enabled: false,
+    }
+}
+
+fn level_cfg(w: usize, h: usize) -> PipelineConfig {
+    PipelineConfig {
+        level_enabled: true,
+        ..cfg(w, h)
     }
 }
 
@@ -249,4 +258,185 @@ fn banner_change_while_streaming_is_not_written() {
         *p.sink().0.last().unwrap(),
         card_yuyv(320, 240, Banner::Lost.text())
     );
+}
+
+// ------------------------------------------------------------ horizon lock
+
+/// RTP clock ticks per frame at 30 fps.
+const TICK: u32 = 3000;
+
+/// Rewrites a plain RTP packet to carry the orientation header extension
+/// (one-byte form, profile 0xBEDE, element ID 1, 8 bytes).
+fn with_orientation(pkt: &[u8], o: [i16; 4]) -> Vec<u8> {
+    let mut out = pkt[..12].to_vec();
+    out[0] |= 0x10;
+    out.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x03, 0x17]);
+    for v in o {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&pkt[12..]);
+    out
+}
+
+/// Phone upright, back camera facing the horizon, rolled 10° about the
+/// screen normal: rotation 90° about x then 10° about z, as wire i16s.
+fn rolled_orientation() -> [i16; 4] {
+    let (s1, c1) = 45f32.to_radians().sin_cos();
+    let (s2, c2) = 5f32.to_radians().sin_cos();
+    let q = [c1 * c2, s1 * c2, -s1 * s2, c1 * s2];
+    q.map(|v| (v * 32767.0).round() as i16)
+}
+
+fn camera() -> CameraInfo {
+    CameraInfo {
+        hfov_deg: 66.5,
+        sensor_orientation: 90,
+        capture_width: 1440,
+        capture_height: 1080,
+        orientation: true,
+    }
+}
+
+/// `n` encoded `w`x`h` frames; frame `i` gets RTP timestamp `ts(i)` and the
+/// orientation extension on every packet when `orient(i)`.
+fn level_datagrams(
+    w: u32,
+    h: u32,
+    n: usize,
+    ts: impl Fn(usize) -> u32,
+    orient: impl Fn(usize) -> bool,
+) -> Vec<Vec<Vec<u8>>> {
+    let mut seq = 100u16;
+    let o = rolled_orientation();
+    encode_test_frames(w, h, n)
+        .iter()
+        .enumerate()
+        .map(|(i, au)| {
+            let pkts = packetize(au, &mut seq, ts(i), 0xABCD);
+            if orient(i) {
+                pkts.iter().map(|p| with_orientation(p, o)).collect()
+            } else {
+                pkts
+            }
+        })
+        .collect()
+}
+
+fn feed(p: &mut Pipeline<VecSink>, frame: &[Vec<u8>], now: Instant) {
+    for d in frame {
+        p.on_datagram(d, now).unwrap();
+    }
+}
+
+#[test]
+fn levelled_frames_written_at_output_size() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(1280, 720), VecSink::default()).unwrap();
+    p.set_level(Some(camera()), 0.25);
+    let frames = level_datagrams(1440, 1080, 5, |i| i as u32 * TICK, |_| true);
+    for (i, f) in frames.iter().enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    let st = p.stats();
+    assert_eq!(st.decode_errors, 0);
+    assert_eq!(st.frames_written, 5);
+    assert_eq!(p.sink().0.len(), 5);
+    assert!(p.sink().0.iter().all(|f| f.len() == 1280 * 720 * 2));
+    assert_eq!(st.level_state, "on");
+    // A rolled phone needs a turn and a zoom to hide the corners.
+    assert!(st.roll_deg.abs() > 1.0, "roll {}", st.roll_deg);
+    assert!(st.zoom > 1.0, "zoom {}", st.zoom);
+    assert!(st.mean_warp_ms > 0.0);
+}
+
+#[test]
+fn no_orientation_falls_back_to_centre_crop() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(1280, 720), VecSink::default()).unwrap();
+    p.set_level(None, 0.25);
+    let frames = level_datagrams(1280, 720, 3, |i| i as u32 * TICK, |_| false);
+    for (i, f) in frames.iter().enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    let st = p.stats();
+    assert_eq!(st.frames_written, 3);
+    assert_eq!(st.decode_errors, 0);
+    assert_eq!(st.level_state, "no_orientation");
+    assert_eq!((st.roll_deg, st.zoom), (0.0, 1.0));
+}
+
+#[test]
+fn mismatched_size_without_camera_is_centre_cropped() {
+    // An old phone (no camera info) sending another size: crop, not drop.
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(320, 240), VecSink::default()).unwrap();
+    p.set_level(None, 0.25);
+    let frames = level_datagrams(640, 360, 3, |i| i as u32 * TICK, |_| false);
+    for (i, f) in frames.iter().enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    assert_eq!(p.stats().frames_written, 3);
+    assert!(p.sink().0.iter().all(|f| f.len() == 320 * 240 * 2));
+    assert_eq!(p.stats().level_state, "no_orientation");
+}
+
+#[test]
+fn level_disabled_reports_off() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(cfg(320, 240), VecSink::default()).unwrap();
+    p.set_level(None, 0.25);
+    for (i, f) in datagrams(320, 240, 2).iter().enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    assert_eq!(p.stats().frames_written, 2);
+    assert_eq!(p.stats().level_state, "off");
+}
+
+#[test]
+fn short_gap_reuses_last_view() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(1280, 720), VecSink::default()).unwrap();
+    p.set_level(Some(camera()), 0.25);
+    // Frame 3 has no orientation, 33 ms after frame 2.
+    let frames = level_datagrams(1440, 1080, 5, |i| i as u32 * TICK, |i| i != 3);
+    for (i, f) in frames.iter().take(3).enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    let before = p.stats();
+    assert_eq!(before.level_state, "on");
+    feed(&mut p, &frames[3], ms(t0, 99));
+    let gap = p.stats();
+    assert_eq!(gap.frames_written, 4);
+    assert_eq!(gap.level_state, "on");
+    assert_eq!(gap.zoom, before.zoom);
+    assert_eq!(gap.roll_deg, before.roll_deg);
+    feed(&mut p, &frames[4], ms(t0, 132));
+    assert_eq!(p.stats().level_state, "on");
+    assert_eq!(p.stats().frames_written, 5);
+}
+
+#[test]
+fn long_gap_resets_after_500ms() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(1280, 720), VecSink::default()).unwrap();
+    p.set_level(Some(camera()), 0.25);
+    // Frame 3 has no orientation and comes 600 ms (RTP) after frame 2.
+    let ts = |i: usize| match i {
+        0..=2 => i as u32 * TICK,
+        _ => 2 * TICK + 54_000 + (i as u32 - 3) * TICK,
+    };
+    let frames = level_datagrams(1440, 1080, 5, ts, |i| i != 3);
+    for (i, f) in frames.iter().take(3).enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    assert_eq!(p.stats().level_state, "on");
+    feed(&mut p, &frames[3], ms(t0, 666));
+    let st = p.stats();
+    assert_eq!(st.frames_written, 4);
+    assert_eq!(st.level_state, "no_orientation");
+    assert_eq!((st.roll_deg, st.zoom), (0.0, 1.0));
+    // Orientation again: levelling resumes.
+    feed(&mut p, &frames[4], ms(t0, 700));
+    assert_eq!(p.stats().level_state, "on");
 }
