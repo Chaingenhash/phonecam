@@ -44,3 +44,28 @@ Levers for Plan 3:
   (needs the app opened once — Plan 5 auto-start).
 - Teams join flapping with the new daemon (unit-tested; Plan 1 saw the pattern).
 - Wrong-secret client on the device (covered by Rust/Kotlin tests).
+
+## Open review items (deferred, from per-task and final reviews)
+
+- **Pairing — online re-run grinding (parked, security):** a full MITM that also
+  makes the real PC connect to it (mDNS spoof) can abort and restart pairing
+  with the phone before code entry; those aborts don't count toward the
+  3-attempt limit, so tens of thousands of re-runs in the 2-min window give a
+  ~percent-level chance of matching codes (the code field visibly flickers).
+  Cheap fix: count every `pair_reveal` toward the 3-attempt limit.
+- Latency: stale-clock pong right after `started` can pin a wrong offset for
+  ≤60 s (visible as "-" + warning); `started` now waits for the first encoded
+  frame (check the PC start timeout).
+- Placeholder: "Phone camera error" banner stays while idle after an error
+  stop; first render of a card runs on the video thread (a few ms, once).
+- Status socket server doesn't check the client's SO_PEERCRED (the 0600 socket
+  in a 0700 dir enforces access); a failed `pair_ok` write after the PC saved
+  leaves a PC-only pairing (status "rejected"; re-pair fixes).
+- Discovery: unchanged endpoints re-sent, `ServiceRemoved` ignored, IPv6
+  link-local scope dropped; `hello` phone_id not normalised.
+- Daemon: stale `stop_at` can stop an unwatched stream without grace (benign);
+  thread-spawn failure edge cases; `cargo fmt` differences in tests/decode.rs.
+- Android: Cancel pairing doesn't close the pairing connection; accept loop can
+  spin on EMFILE; eviction may hit a connection mid-auth under a flood;
+  exported activity extras (accepted on a dedicated phone).
+- Test-only: fake-phone timer thread leak; a few timing-sensitive tests.
