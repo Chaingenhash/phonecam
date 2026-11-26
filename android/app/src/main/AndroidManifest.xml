@@ -12,7 +12,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <application android:label="phonecam">
+    <!-- No Auto Backup: the pairing secret must never leave the device. -->
+    <application
+        android:allowBackup="false"
+        android:label="phonecam">
         <activity
             android:name=".MainActivity"
             android:exported="true"
