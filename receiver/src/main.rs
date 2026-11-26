@@ -95,21 +95,42 @@ const MAX_CAPTURE: u32 = 4096;
 /// Longest roll smoothing, seconds.
 const MAX_SMOOTH_S: f32 = 5.0;
 
-/// `[level]` over its defaults, checked against the output size.
+/// `[level]` over its defaults. Capture sizes are only derived and checked
+/// when levelling is on; unset ones follow the output size (4:3, at least
+/// 1440x1080), explicit ones must be even, at least the output size and at
+/// most 4096.
 fn level_settings(l: LevelConfig, width: u32, height: u32) -> anyhow::Result<LevelSettings> {
     let d = LevelSettings::default();
-    let s = LevelSettings {
-        enabled: l.enabled.unwrap_or(d.enabled),
-        smooth_s: l.smooth_s.unwrap_or(d.smooth_s),
-        capture_width: l.capture_width.unwrap_or(d.capture_width),
-        capture_height: l.capture_height.unwrap_or(d.capture_height),
-    };
-    if !(0.0..=MAX_SMOOTH_S).contains(&s.smooth_s) {
+    let enabled = l.enabled.unwrap_or(d.enabled);
+    let smooth_s = l.smooth_s.unwrap_or(d.smooth_s);
+    if !(0.0..=MAX_SMOOTH_S).contains(&smooth_s) {
         anyhow::bail!(
-            "config level.smooth_s: must be between 0 and {MAX_SMOOTH_S}, got {}",
-            s.smooth_s
+            "config level.smooth_s: must be between 0 and {MAX_SMOOTH_S}, got {smooth_s}"
         );
     }
+    if !enabled {
+        return Ok(LevelSettings {
+            enabled,
+            smooth_s,
+            capture_width: l.capture_width.unwrap_or(d.capture_width),
+            capture_height: l.capture_height.unwrap_or(d.capture_height),
+        });
+    }
+    let even_up = |v: u32| v + v % 2;
+    // 4:3 and at least the default capture; the width leads so a wide output
+    // still gets vertical room to rotate in.
+    let derived_w = d.capture_width.max(width).min(MAX_CAPTURE);
+    let derived_h = d
+        .capture_height
+        .max(height)
+        .max(even_up(derived_w * 3 / 4))
+        .min(MAX_CAPTURE);
+    let s = LevelSettings {
+        enabled,
+        smooth_s,
+        capture_width: l.capture_width.unwrap_or(derived_w),
+        capture_height: l.capture_height.unwrap_or(derived_h),
+    };
     for (key, v, out) in [
         ("capture_width", s.capture_width, width),
         ("capture_height", s.capture_height, height),
@@ -426,6 +447,41 @@ mod tests {
                 "{l:?}"
             );
         }
+    }
+
+    #[test]
+    fn level_disabled_skips_capture_checks() {
+        let file = level_cfg(LevelConfig {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        let a = args(&["--width", "1920", "--height", "1080"]);
+        assert!(daemon_config(&a, &file, Path::new("/p.json")).is_ok());
+        let odd = level_cfg(LevelConfig {
+            enabled: Some(false),
+            capture_width: Some(1281),
+            ..Default::default()
+        });
+        assert!(daemon_config(&a, &odd, Path::new("/p.json")).is_ok());
+    }
+
+    #[test]
+    fn level_default_capture_derived_for_large_output() {
+        let a = args(&["--width", "1920", "--height", "1080"]);
+        let c = daemon_config(&a, &Config::default(), Path::new("/p.json")).unwrap();
+        assert_eq!(
+            (c.level.capture_width, c.level.capture_height),
+            (1920, 1440)
+        );
+    }
+
+    #[test]
+    fn level_default_capture_for_720p_is_1440x1080() {
+        let c = daemon_config(&args(&[]), &Config::default(), Path::new("/p.json")).unwrap();
+        assert_eq!(
+            (c.level.capture_width, c.level.capture_height),
+            (1440, 1080)
+        );
     }
 
     #[test]
