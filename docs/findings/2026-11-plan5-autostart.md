@@ -28,3 +28,10 @@ consumer = `v4l2-ctl` streaming from `/dev/video10` (no touch on the phone).
 - MIUI blocks `adb shell input` (needs the SIM-gated "USB debugging (Security
   settings)"), so UI checks need the user's hands.
 - Device Owner not implemented; README says so.
+
+## After the final review (fixes, re-verified on hardware)
+
+| Check | Result |
+|---|---|
+| Overlay off, reboot, consumer watching, user opens the app | daemon retries every 10 s → streaming again, hint gone (p50 102 ms) |
+| Overlay on, reboot (trampoline + 5 s fallback check) | `boot: TRAMPOLINE` → streaming, no false fallback (p50 108 ms) |
