@@ -60,6 +60,14 @@ with a little shake smoothing. Today nothing handles rotation at all: an upright
 - **Capture size:** when `start` asks for orientation (below), capture 4:3 at
   `capture_width`×`capture_height` from `start` (daemon default 1440×1080) instead
   of the output size. Encoder level must cover it (AVC level 4.0 for 1440×1080@30).
+  If the camera does not offer that size for the encoder surface
+  (`StreamConfigurationMap.getOutputSizes(MediaCodec::class.java)`), use the
+  supported 4:3 size closest to it with height ≥ the output height; if there is
+  none, stream the output size without orientation (today's behaviour). The size
+  actually used is reported in `started` (*Builder check; implementer's call*).
+- **Bitrate:** unchanged — `start.bitrate` from config (4 Mbps default). Hardware
+  verification compares 4 vs 6 Mbps at 1440×1080; raise the default only if 6 is
+  visibly sharper (*implementer's call*).
 - **Orientation sensor:** `TYPE_GAME_ROTATION_VECTOR` (gyro+accel, no
   magnetometer; world Z = up, yaw arbitrary), fastest rate (≥ 100 Hz), registered
   only while streaming. Keep ~1 s of samples.
@@ -73,7 +81,7 @@ with a little shake smoothing. Today nothing handles rotation at all: an upright
   frame as Android defines it. On **every packet** of the frame (robust to loss;
   12 bytes per packet including the extension header). Frames without
   orientation carry no extension.
-- **`started` gains** `camera`: `{ "hfov_deg": f32, "sensor_orientation": 0|90|180|270, "facing": "back" }`
+- **`started` gains** `camera`: `{ "hfov_deg": f32, "sensor_orientation": 0|90|180|270, "facing": "back", "capture_width": u32, "capture_height": u32, "orientation": bool }`
   — horizontal field of view of the *capture* (from `LENS_FOCAL_LENGTH`,
   `SENSOR_INFO_PHYSICAL_SIZE`, active array and the 4:3 crop), and
   `SENSOR_ORIENTATION`, so the PC can map device axes to image axes.
@@ -113,8 +121,11 @@ with a little shake smoothing. Today nothing handles rotation at all: an upright
   (or nearest) sample U/V at half resolution, write YUYV directly. Parallel over
   rows. Budget ≤ 8 ms per 1280×720 frame on this laptop; if over, map 8×8 blocks
   exactly and interpolate inside blocks.
-- **No orientation** (old phone, sensor missing, frame without extension): centre
-  crop to 16:9 and scale; keep the last zoom smoothing state reset.
+- **No orientation:** a frame without the extension reuses the last orientation
+  for up to 500 ms (a lost packet or a short sensor gap must not flash an
+  unlevelled frame); after that, or when the phone never sends orientation (old
+  app, no sensor, `started.camera.orientation = false`), centre crop to 16:9 and
+  scale, with the zoom smoothing reset (*implementer's call*).
 - **Config:** `[level]` section: `enabled = true` (default), `smooth_s = 0.25`
   (0 = no shake smoothing, levelling only), `capture_width = 1440`,
   `capture_height = 1080`. `enabled = false` → today's pipeline exactly (phone asked
