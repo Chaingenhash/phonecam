@@ -28,10 +28,14 @@ sealed interface SessionAction {
 
     data object StopCamera : SessionAction
 
-    /** Display the 6-digit pairing code and the (sanitised) name of the PC pairing. */
-    data class ShowCode(val code: String, val pcName: String) : SessionAction
+    /**
+     * Ask the user for the 6-digit code shown by the PC named [pcName]
+     * (sanitised); feed it to [ControlSession.onCodeEntered]. [failedAttempts]
+     * > 0: the last code typed was wrong (this many failures in this window).
+     */
+    data class AskCode(val pcName: String, val failedAttempts: Int = 0) : SessionAction
 
-    /** Remove the pairing code from the screen (pairing finished or aborted). */
+    /** Remove the code entry from the screen (pairing finished or aborted). */
     data object HideCode : SessionAction
 
     /**
@@ -53,8 +57,9 @@ data class CameraState(val start: SessionAction.StartCamera?, val ssrc: Int, val
 
 /**
  * Pairing mode ("Pair new PC"): open for [DURATION_MS], closed early by a
- * successful pairing or [MAX_FAILED_CONFIRMS] wrong confirmations. One instance
- * is shared by every connection (each failed confirm closes its connection).
+ * successful pairing or [MAX_FAILED_CONFIRMS] failed confirmations (wrong codes
+ * typed, or `pair_ok` MACs that do not verify). One instance is shared by every
+ * connection.
  * Only one connection may pair at a time: the first `pair_start` takes the
  * lock ([tryAcquire]) until that session ends ([release]).
  * Thread-safe; time is passed in.
@@ -122,12 +127,19 @@ class PairingWindow {
  * connection at [closeDeadlineMs] (unauthenticated limits; keepalive is the
  * server's job once authenticated). Not thread-safe: one thread per session.
  *
+ * Pairing: the PC shows the code; after a checked `pair_reveal` the phone asks
+ * the user for it ([SessionAction.AskCode]) and compares it in constant time
+ * ([onCodeEntered]). Only a match sends `pair_confirm` (`phone-confirm` MAC);
+ * the PC's `pair_ok` (`pc-confirm` MAC) must then verify before the pairing is
+ * saved. A rogue PC cannot pass without the user typing *its* code here.
+ *
  * Behavioural reference: receiver/tests/fake_phone/mod.rs.
  */
 class ControlSession(
     private val phoneId: String,
     private val name: String,
-    private var pairing: StoredPairing?,
+    /** The app's stored pairing, read when needed (never captured): a pairing saved later applies. */
+    private val pairing: () -> StoredPairing?,
     private val pairingWindow: PairingWindow,
     private val rng: SecureRandom,
     private val peerIp: String,
@@ -146,7 +158,16 @@ class ControlSession(
             val phonePriv: ByteArray,
             val phonePub: ByteArray,
         ) : PairState
-        class Revealed(val pcId: String, val pcName: String, val secret: ByteArray, val confirmKey: ByteArray) :
+        /** Reveal checked: asking the user for the code. */
+        class AwaitingCode(
+            val pcId: String,
+            val pcName: String,
+            val secret: ByteArray,
+            val confirmKey: ByteArray,
+            val code: String,
+        ) : PairState
+        /** The right code was typed and `pair_confirm` sent: waiting for `pair_ok`. */
+        class Confirming(val pcId: String, val pcName: String, val secret: ByteArray, val confirmKey: ByteArray) :
             PairState
     }
 
@@ -163,18 +184,21 @@ class ControlSession(
     /** In the pairing flow (after `pair_start`): exempt from connection eviction. */
     val isPairing: Boolean get() = pair != PairState.Idle
 
+    /** Asking the user for the code (feed it to [onCodeEntered]). */
+    val isAwaitingCode: Boolean get() = pair is PairState.AwaitingCode
+
     fun hello(): JSONObject = JSONObject()
         .put("t", "hello")
         .put("v", 1)
         .put("phone_id", phoneId)
         .put("name", name)
-        .put("paired", pairing != null)
+        .put("paired", pairing() != null)
         .put("nonce", Hex.encode(nonce))
 
     /**
      * When the server must close this connection: 5 s after it opened while
      * unauthenticated; the end of the pairing window once `pair_pub` was sent
-     * (a human is reading the code); null once authenticated.
+     * (a human is typing the code); null once authenticated.
      */
     fun closeDeadlineMs(): Long? = when {
         authenticated -> null
@@ -198,6 +222,28 @@ class ControlSession(
      * a code this session showed and releases the pairing lock. Idempotent.
      */
     fun onClosed(): List<SessionAction> = endPairing()
+
+    /**
+     * The user typed [typed] (the code the PC shows) and tapped Pair. Wrong:
+     * counted; the user may retype ([SessionAction.AskCode] with the count)
+     * until the third failure aborts and ends pairing mode. Right: send
+     * `pair_confirm`. Ignored unless this session is asking for a code.
+     */
+    fun onCodeEntered(typed: String, nowMs: Long): List<SessionAction> {
+        val st = pair as? PairState.AwaitingCode ?: return emptyList()
+        if (!pairingWindow.isOwnedBy(this, nowMs)) return abort() // window ended or lock lost
+        val ok = Crypto.eq(typed.trim().toByteArray(Charsets.US_ASCII), st.code.toByteArray(Charsets.US_ASCII))
+        if (!ok) {
+            pairingWindow.recordFailedConfirm()
+            if (!pairingWindow.isOpen(nowMs)) return abort() // third failure: pairing mode is over
+            return listOf(SessionAction.AskCode(st.pcName, pairingWindow.failedConfirms))
+        }
+        pair = PairState.Confirming(st.pcId, st.pcName, st.secret, st.confirmKey)
+        return reply(
+            JSONObject().put("t", "pair_confirm")
+                .put("mac", Hex.encode(Crypto.confirmMac(st.confirmKey, "phone-confirm"))),
+        )
+    }
 
     /** The camera is running; announces `started` to an authenticated PC. */
     fun onCameraStarted(ssrc: Int, clock: String): List<SessionAction> {
@@ -241,7 +287,7 @@ class ControlSession(
             "auth" -> onAuth(msg)
             "pair_start" -> if (pair == PairState.Idle) onPairStart(msg, nowMs) else close()
             "pair_reveal" -> (pair as? PairState.Committed)?.let { onPairReveal(it, msg, nowMs) } ?: close()
-            "pair_confirm" -> (pair as? PairState.Revealed)?.let { onPairConfirm(it, msg, nowMs) } ?: close()
+            "pair_ok" -> (pair as? PairState.Confirming)?.let { onPairOk(it, msg, nowMs) } ?: close()
             "pair_abort" -> endPairing() + SessionAction.Close
             in KNOWN_TYPES -> close() // anything else before authentication (start, ping, ...)
             else -> emptyList() // unknown "t": forward compatibility
@@ -249,7 +295,7 @@ class ControlSession(
     }
 
     private fun onAuth(msg: JSONObject): List<SessionAction> {
-        val p = pairing
+        val p = pairing() // the current pairing, not the one when this connection opened
         val pcId = msg.getString("pc_id")
         val pcNonce = Hex.decode32OrNull(msg.getString("pc_nonce"))
         val mac = Hex.decode32OrNull(msg.getString("mac"))
@@ -311,32 +357,27 @@ class ControlSession(
         val shared = X25519.shared(st.phonePriv, pcPub)
         if (shared.all { it == 0.toByte() }) return abort() // low-order point: not contributory
         val (secret, confirmKey) = Crypto.derivePairKeys(shared, nonce, pcPub, st.phonePub)
-        pair = PairState.Revealed(st.pcId, st.pcName, secret, confirmKey)
-        return listOf(SessionAction.ShowCode(Crypto.pairCode(confirmKey), st.pcName))
+        pair = PairState.AwaitingCode(st.pcId, st.pcName, secret, confirmKey, Crypto.pairCode(confirmKey))
+        return listOf(SessionAction.AskCode(st.pcName))
     }
 
-    private fun onPairConfirm(st: PairState.Revealed, msg: JSONObject, nowMs: Long): List<SessionAction> {
+    private fun onPairOk(st: PairState.Confirming, msg: JSONObject, nowMs: Long): List<SessionAction> {
         val mac = Hex.decode32OrNull(msg.getString("mac"))
         if (!pairingWindow.isOwnedBy(this, nowMs)) return abort() // window ended or lock lost
         if (mac == null || !Crypto.eq(Crypto.confirmMac(st.confirmKey, "pc-confirm"), mac)) {
             pairingWindow.recordFailedConfirm()
             return abort()
         }
-        val saved = StoredPairing(st.pcId, st.pcName, st.secret)
-        pairing = saved
         val hide = endPairing()
         pairingWindow.close()
         openedAtMs = nowMs // back to an ordinary unauthenticated connection: a fresh 5 s
-        return listOf<SessionAction>(SessionAction.SavePairing(saved.pcId, saved.pcName, saved.secret)) + hide + listOf(
-            SessionAction.Reply(
-                JSONObject().put("t", "pair_ok").put("mac", Hex.encode(Crypto.confirmMac(st.confirmKey, "phone-confirm"))),
-            ),
-        )
+        // Persisted by the app before anything else; auth then reads it via `pairing`.
+        return listOf<SessionAction>(SessionAction.SavePairing(st.pcId, st.pcName, st.secret)) + hide
     }
 
-    /** Leave the pairing flow: release the pairing lock; HideCode if a code was on screen. */
+    /** Leave the pairing flow: release the pairing lock; HideCode if the code entry was on screen. */
     private fun endPairing(): List<SessionAction> {
-        val shown = pair is PairState.Revealed
+        val shown = pair is PairState.AwaitingCode || pair is PairState.Confirming
         pairingWindow.release(this)
         pair = PairState.Idle
         return if (shown) listOf(SessionAction.HideCode) else emptyList()

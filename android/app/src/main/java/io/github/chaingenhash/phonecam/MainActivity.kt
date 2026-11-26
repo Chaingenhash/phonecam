@@ -14,13 +14,19 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.text.InputFilter
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Status line, paired PC, **Pair new PC** (2-min pairing mode; the 6-digit code
- * is shown large) and **Forget PC**. Opening the app starts ready mode (the
+ * Status line, paired PC, **Pair new PC** (2-min pairing mode: once a PC runs
+ * `phonecam pair`, a field asks for the 6-digit code that PC shows, with a
+ * **Pair** button) and **Forget PC**. Opening the app starts ready mode (the
  * camera foreground service must start while the app is visible).
  * Headless control: `--ez ready true` starts ready mode, `--ez quit true` stops it.
  */
@@ -30,7 +36,10 @@ class MainActivity : Activity() {
     private lateinit var pairButton: Button
     private lateinit var forgetButton: Button
     private lateinit var codeLabel: TextView
-    private lateinit var codeView: TextView
+    private lateinit var codeInput: EditText
+    private lateinit var codeButton: Button
+    /** The code request currently on screen (to reset the field when a new one appears). */
+    private var shownAsk: Any? = null
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { Prefs(this) }
     private var pendingStart = false
@@ -53,16 +62,27 @@ class MainActivity : Activity() {
             setOnClickListener { confirmForget() }
         }
         codeLabel = TextView(this).apply { setPadding(0, pad * 2, 0, 0); gravity = Gravity.CENTER }
-        codeView = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 72f)
+        codeInput = EditText(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 48f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(6))
+            hint = "000000"
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { _, id, _ ->
+                (id == EditorInfo.IME_ACTION_DONE).also { if (it) submitCode() }
+            }
+        }
+        codeButton = Button(this).apply {
+            text = "Pair"
+            setOnClickListener { submitCode() }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(statusView); addView(pairedView); addView(pairButton); addView(forgetButton)
-            addView(codeLabel); addView(codeView)
+            addView(codeLabel); addView(codeInput); addView(codeButton)
         })
         handleIntent(intent, launch = true)
     }
@@ -128,6 +148,16 @@ class MainActivity : Activity() {
         render()
     }
 
+    private fun submitCode() {
+        val code = codeInput.text.toString().trim()
+        if (code.length != 6) {
+            codeInput.error = "6 digits"
+            return
+        }
+        codeInput.setText("")
+        ReadyService.enterCode(code)
+    }
+
     private fun confirmForget() {
         val pc = prefs.pairing?.pcName ?: return
         AlertDialog.Builder(this)
@@ -154,20 +184,24 @@ class MainActivity : Activity() {
         val now = SystemClock.elapsedRealtime()
         val left = if (until != null && now < until) (until - now) / 1000 else null
         pairButton.text = if (left != null) "Cancel pairing (%d:%02d)".format(left / 60, left % 60) else "Pair new PC"
-        val code = ReadyService.code
-        when {
-            code != null -> {
-                codeLabel.text = "Type this code into  phonecam pair  on ${code.second}"
-                codeView.text = code.first
+        val ask = ReadyService.askCode
+        val asking = ask != null
+        codeInput.visibility = if (asking) View.VISIBLE else View.GONE
+        codeButton.visibility = if (asking) View.VISIBLE else View.GONE
+        if (ask !== shownAsk) {
+            shownAsk = ask
+            if (ask != null) {
+                codeInput.setText("")
+                codeInput.requestFocus()
+                getSystemService(InputMethodManager::class.java)?.showSoftInput(codeInput, 0)
             }
-            left != null -> {
-                codeLabel.text = "Pairing mode: run  phonecam pair  on the PC"
-                codeView.text = ""
-            }
-            else -> {
-                codeLabel.text = ""
-                codeView.text = ""
-            }
+        }
+        codeLabel.text = when {
+            ask != null && ask.failedAttempts > 0 ->
+                "Wrong code (${ask.failedAttempts} of 3 attempts used). Type the code shown on ${ask.pcName}:"
+            ask != null -> "Code from ${ask.pcName} (shown by  phonecam pair):"
+            left != null -> "Pairing mode: run  phonecam pair  on the PC"
+            else -> ""
         }
     }
 

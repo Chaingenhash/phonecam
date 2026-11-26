@@ -85,6 +85,7 @@ class ReadyService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         prefs = Prefs(this)
         clock = PhoneClock.forBackCamera(this)
         Log.i(TAG, "ready: phone_id ${prefs.phoneId}, camera clock ${clock.name}")
@@ -129,6 +130,7 @@ class ReadyService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        instance = null
         running = false
         advertiser.stop()
         server.shutdown()
@@ -148,7 +150,7 @@ class ReadyService : Service() {
     private fun newSession(peerIp: String, nowMs: Long) = ControlSession(
         phoneId = prefs.phoneId,
         name = Build.MODEL,
-        pairing = prefs.pairing,
+        pairing = { prefs.pairing }, // read at use: a later SavePairing/Forget applies
         pairingWindow = pairingWindow,
         rng = rng,
         peerIp = peerIp,
@@ -164,8 +166,8 @@ class ReadyService : Service() {
                 stopCameraAndForget()
                 peer.call { it.onCameraStopped("requested") } // always, even if nothing was running
             }
-            is SessionAction.ShowCode -> {
-                code = a.code to a.pcName
+            is SessionAction.AskCode -> {
+                askCode = a
                 notifyUi()
             }
             SessionAction.HideCode -> hideCode()
@@ -384,9 +386,11 @@ class ReadyService : Service() {
             private set
         @Volatile var lastError: String? = null
             private set
-        /** (code, PC name) while a pairing code is on screen. */
-        @Volatile var code: Pair<String, String>? = null
+        /** While a pairing asks the user for the code shown on the PC. */
+        @Volatile var askCode: SessionAction.AskCode? = null
             private set
+
+        @Volatile private var instance: ReadyService? = null
 
         /** Called on the main thread whenever the state above changes. */
         var listener: (() -> Unit)? = null
@@ -398,8 +402,14 @@ class ReadyService : Service() {
         }
 
         fun hideCode() {
-            code = null
+            askCode = null
             notifyUi()
+        }
+
+        /** The user typed [code] (shown by `phonecam pair` on the PC) and tapped Pair. */
+        fun enterCode(code: String) {
+            val svc = instance ?: return
+            svc.onCtl { svc.server.enterCode(code) } // socket I/O: off the main thread
         }
 
         /** Must be called while the activity is visible (camera FGS rule). */

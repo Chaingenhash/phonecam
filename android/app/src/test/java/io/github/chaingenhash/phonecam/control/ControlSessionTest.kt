@@ -3,7 +3,8 @@ package io.github.chaingenhash.phonecam.control
 import io.github.chaingenhash.phonecam.control.SessionAction.Close
 import io.github.chaingenhash.phonecam.control.SessionAction.Reply
 import io.github.chaingenhash.phonecam.control.SessionAction.SavePairing
-import io.github.chaingenhash.phonecam.control.SessionAction.ShowCode
+import io.github.chaingenhash.phonecam.control.SessionAction.AskCode
+import io.github.chaingenhash.phonecam.control.SessionAction.HideCode
 import io.github.chaingenhash.phonecam.control.SessionAction.StartCamera
 import io.github.chaingenhash.phonecam.control.SessionAction.StopCamera
 import org.json.JSONObject
@@ -33,14 +34,18 @@ class ControlSessionTest {
     private val pcNonce = Vectors.inBytes("pc_nonce")
     private val secret = Vectors.exBytes("secret")
 
+    /** The app's stored pairing, read by sessions at auth time. */
+    private class Store(var pairing: StoredPairing?)
+
     private fun session(
         pairing: StoredPairing? = StoredPairing(pcId, pcName, secret),
         window: PairingWindow = PairingWindow(),
         camera: CameraState? = null,
+        store: Store = Store(pairing),
     ) = ControlSession(
         phoneId = "0123456789abcdef0123456789abcdef",
         name = "Redmi",
-        pairing = pairing,
+        pairing = { store.pairing },
         pairingWindow = window,
         rng = ScriptedRandom(nonce, Vectors.inBytes("phone_priv")),
         peerIp = peer,
@@ -238,10 +243,45 @@ class ControlSessionTest {
         assertEquals(emptyList<SessionAction>(), authed().onMessage(msg("set_bitrate", "bitrate" to 1), t0))
     }
 
-    // ---- pairing ------------------------------------------------------------
+    // ---- the stored pairing is read when it is used --------------------------
+
+    @Test
+    fun pairingIsReadAtAuthTimeNotAtConstruction() {
+        val store = Store(null)
+        val s = session(store = store)
+        // Paired after the connection opened (e.g. on another connection).
+        store.pairing = StoredPairing(pcId, pcName, secret)
+        assertEquals(listOf("auth_ok"), s.onMessage(auth(), t0).types())
+    }
+
+    @Test
+    fun replacedPairingRejectsTheOldSecret() {
+        val store = Store(StoredPairing(pcId, pcName, secret))
+        val s = session(store = store)
+        // A new pairing replaced the old one after this connection opened.
+        store.pairing = StoredPairing(pcId, pcName, ByteArray(32) { 9 })
+        val out = s.onMessage(auth(), t0)
+        assertEquals(listOf("auth_fail"), out.types())
+        assertEquals(Close, out.last())
+    }
+
+    // ---- pairing: the PC shows the code, the user types it on the phone ------
+
+    private val code = Vectors.ex("code")
+    private val wrongCode get() = "%06d".format((code.toInt() + 1) % 1_000_000)
 
     private fun pairStart(s: ControlSession, commit: String = Vectors.ex("commit")) =
         s.onMessage(msg("pair_start", "pc_id" to "new-pc", "pc_name" to "desk", "pc_commit" to commit), t0 + 100)
+
+    private val pairReveal get() = msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub"))
+    private fun pairOk(mac: String = Vectors.ex("pc_confirm")) = msg("pair_ok", "mac" to mac)
+
+    /** A session asking for the code (after a checked reveal), holding the pairing lock. */
+    private fun asking(window: PairingWindow, store: Store = Store(null)): ControlSession =
+        session(window = window, store = store).also {
+            assertEquals(listOf("pair_pub"), pairStart(it).types())
+            assertEquals(listOf<SessionAction>(AskCode("desk")), it.onMessage(pairReveal, t0))
+        }
 
     @Test
     fun pairStartRefusedOutsidePairingMode() {
@@ -261,7 +301,7 @@ class ControlSessionTest {
         val out = s.onMessage(msg("pair_reveal", "pc_pub" to Hex.encode(wrongPub)), t0 + 200)
         assertEquals(listOf("pair_abort"), out.types())
         assertEquals(Close, out.last())
-        assertTrue(out.none { it is ShowCode })
+        assertTrue(out.none { it is AskCode })
     }
 
     @Test
@@ -275,71 +315,131 @@ class ControlSessionTest {
     }
 
     @Test
-    fun pairHappyPathShowsCodeAndSaves() {
+    fun pairHappyPath() {
         val window = openWindow()
-        val s = session(pairing = null, window = window)
+        val store = Store(null)
+        val s = session(window = window, store = store)
         val pub = pairStart(s).replies().single()
         assertEquals(Vectors.ex("phone_pub"), pub.getString("phone_pub"))
 
-        val reveal = s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0 + 200)
-        assertEquals(listOf<SessionAction>(ShowCode(Vectors.ex("code"), "desk")), reveal)
+        // The phone asks for the code shown on the PC; it never displays one.
+        val reveal = s.onMessage(pairReveal, t0 + 200)
+        assertEquals(listOf<SessionAction>(AskCode("desk")), reveal)
 
-        val confirm = s.onMessage(msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), t0 + 300)
-        val save = confirm.filterIsInstance<SavePairing>().single()
+        // The user types the right code: the phone confirms first.
+        val typed = s.onCodeEntered(code, t0 + 300)
+        val confirm = typed.replies().single()
+        assertEquals("pair_confirm", confirm.getString("t"))
+        assertEquals(Vectors.ex("phone_confirm"), confirm.getString("mac"))
+        assertTrue(typed.none { it is SavePairing || it == Close })
+        assertTrue(window.isOpen(t0 + 300))
+        assertEquals(t0 + PairingWindow.DURATION_MS, s.closeDeadlineMs())
+
+        // The PC's pair_ok verifies: save, hide the code entry, no reply.
+        val ok = s.onMessage(pairOk(), t0 + 400)
+        val save = ok.filterIsInstance<SavePairing>().single()
         assertEquals("new-pc", save.pcId)
         assertEquals("desk", save.pcName)
         assertArrayEquals(secret, save.secret)
-        val ok = confirm.replies().single()
-        assertEquals("pair_ok", ok.getString("t"))
-        assertEquals(Vectors.ex("phone_confirm"), ok.getString("mac"))
-        assertTrue(confirm.indexOf(save) < confirm.indexOfFirst { it is Reply })
-        assertTrue(confirm.none { it == Close })
-        assertFalse(window.isOpen(t0 + 300))
+        assertEquals(ok.indexOf(save), 0)
+        assertTrue(ok.contains(HideCode))
+        assertTrue(ok.replies().isEmpty())
+        assertTrue(ok.none { it == Close })
+        assertFalse(window.isOpen(t0 + 400))
 
         // Back to an ordinary unauthenticated connection with a fresh 5 s ...
-        assertEquals(t0 + 300 + ControlSession.UNAUTH_LIMIT_MS, s.closeDeadlineMs())
-        // ... that can authenticate with the new pairing.
-        val authOut = s.onMessage(auth(id = "new-pc"), t0 + 400)
+        assertEquals(t0 + 400 + ControlSession.UNAUTH_LIMIT_MS, s.closeDeadlineMs())
+        // ... that can authenticate with the new pairing once the app stored it.
+        store.pairing = StoredPairing(save.pcId, save.pcName, save.secret)
+        val authOut = s.onMessage(auth(id = "new-pc"), t0 + 500)
         assertEquals(listOf("auth_ok"), authOut.types())
         assertEquals(Vectors.ex("mac_phone"), authOut.replies()[0].getString("mac"))
     }
 
     @Test
-    fun badConfirmAbortsAndCounts() {
-        val window = openWindow()
-        val s = session(window = window)
-        pairStart(s)
-        s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0)
-        val out = s.onMessage(msg("pair_confirm", "mac" to Vectors.ex("phone_confirm")), t0)
-        assertEquals(listOf("pair_abort"), out.types())
-        assertTrue(out.contains(SessionAction.HideCode))
-        assertEquals(Close, out.last())
-        assertTrue(out.none { it is SavePairing })
-        assertEquals(1, window.failedConfirms)
-        assertTrue(window.isOpen(t0))
+    fun codeEntryToleratesSurroundingWhitespace() {
+        val s = asking(openWindow())
+        assertEquals(listOf("pair_confirm"), s.onCodeEntered(" $code\n", t0).types())
     }
 
     @Test
-    fun threeBadConfirmsEndPairingMode() {
+    fun wrongCodeCanBeRetypedWithoutReconnecting() {
         val window = openWindow()
-        repeat(3) { i ->
-            assertTrue("attempt $i", window.isOpen(t0))
-            val s = session(window = window)
-            assertEquals(listOf("pair_pub"), pairStart(s).types())
-            s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0)
-            val out = s.onMessage(msg("pair_confirm", "mac" to "00".repeat(32)), t0)
-            assertEquals(listOf("pair_abort"), out.types())
-        }
+        val s = asking(window)
+        val out = s.onCodeEntered(wrongCode, t0)
+        // Nothing goes to the PC; the phone asks again, saying the code was wrong.
+        assertEquals(listOf<SessionAction>(AskCode("desk", failedAttempts = 1)), out)
+        assertEquals(1, window.failedConfirms)
+        assertTrue(window.isOpen(t0))
+        assertTrue(s.isPairing)
+        assertEquals(listOf("pair_confirm"), s.onCodeEntered(code, t0).types())
+    }
+
+    @Test
+    fun threeWrongCodesAbortAndEndPairingMode() {
+        val window = openWindow()
+        val s = asking(window)
+        assertEquals(listOf<SessionAction>(AskCode("desk", 1)), s.onCodeEntered(wrongCode, t0))
+        assertEquals(listOf<SessionAction>(AskCode("desk", 2)), s.onCodeEntered("12", t0))
+        val out = s.onCodeEntered(wrongCode, t0)
+        assertEquals(listOf("pair_abort"), out.types())
+        assertTrue(out.contains(HideCode))
+        assertEquals(Close, out.last())
+        assertTrue(out.none { it is SavePairing })
         assertFalse(window.isOpen(t0))
         assertEquals(listOf("pair_refused"), pairStart(session(window = window)).types())
     }
 
     @Test
-    fun pcAbortClosesAndHidesCode() {
-        val s = session(window = openWindow())
-        pairStart(s)
-        s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0)
-        assertEquals(listOf(SessionAction.HideCode, Close), s.onMessage(msg("pair_abort"), t0))
+    fun pairOkBeforeTheCodeWasTypedCloses() {
+        // A rogue PC holds a valid confirm_key for its own connection; without the
+        // user typing its code into the phone it must get nowhere.
+        val window = openWindow()
+        val s = asking(window)
+        val out = s.onMessage(pairOk(), t0)
+        assertTrue(out.none { it is SavePairing })
+        assertTrue(out.contains(HideCode))
+        assertEquals(Close, out.last())
+    }
+
+    @Test
+    fun pairConfirmFromThePcCloses() {
+        // The old direction: the PC may not confirm; the phone does.
+        val s = asking(openWindow())
+        val out = s.onMessage(msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), t0)
+        assertTrue(out.none { it is SavePairing })
+        assertEquals(Close, out.last())
+        assertTrue(s.onCodeEntered(code, t0).isEmpty()) // the pairing is gone
+    }
+
+    @Test
+    fun badPairOkAbortsAndCounts() {
+        val window = openWindow()
+        val s = asking(window)
+        s.onCodeEntered(code, t0)
+        val out = s.onMessage(pairOk(mac = Vectors.ex("phone_confirm")), t0)
+        assertEquals(listOf("pair_abort"), out.types())
+        assertTrue(out.contains(HideCode))
+        assertEquals(Close, out.last())
+        assertTrue(out.none { it is SavePairing })
+        assertEquals(1, window.failedConfirms)
+        // The lock is free again.
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
+
+    @Test
+    fun codeEnteredWithoutAPairingIsIgnored() {
+        assertTrue(session(window = openWindow()).onCodeEntered(code, t0).isEmpty())
+        val committed = session(window = openWindow()).also { pairStart(it) }
+        assertTrue(committed.onCodeEntered(code, t0).isEmpty())
+        val confirming = asking(openWindow()).also { it.onCodeEntered(code, t0) }
+        assertTrue(confirming.onCodeEntered(code, t0).isEmpty())
+    }
+
+    @Test
+    fun pcAbortClosesAndHidesCodeEntry() {
+        val s = asking(openWindow())
+        assertEquals(listOf(HideCode, Close), s.onMessage(msg("pair_abort"), t0))
     }
 
     @Test
@@ -348,9 +448,17 @@ class ControlSessionTest {
         val s = session(window = window)
         pairStart(s)
         val late = t0 + PairingWindow.DURATION_MS
-        val out = s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), late)
+        val out = s.onMessage(pairReveal, late)
         assertEquals(Close, out.last())
-        assertTrue(out.none { it is ShowCode })
+        assertTrue(out.none { it is AskCode })
+    }
+
+    @Test
+    fun codeEnteredAfterWindowEndAborts() {
+        val s = asking(openWindow())
+        val out = s.onCodeEntered(code, t0 + PairingWindow.DURATION_MS)
+        assertEquals(listOf("pair_abort"), out.types())
+        assertEquals(Close, out.last())
     }
 
     @Test
@@ -370,40 +478,35 @@ class ControlSessionTest {
         pairStart(s)
         // After pair_pub: only the pairing window bounds the connection.
         assertEquals(t0 + PairingWindow.DURATION_MS, s.closeDeadlineMs())
-        s.onMessage(msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), t0)
+        s.onMessage(pairReveal, t0)
+        assertEquals(t0 + PairingWindow.DURATION_MS, s.closeDeadlineMs())
+        s.onCodeEntered(code, t0)
         assertEquals(t0 + PairingWindow.DURATION_MS, s.closeDeadlineMs())
         assertNull(authed().closeDeadlineMs())
     }
 
-    // ---- the code never outlives its session; one pairing connection at a time ----
-
-    private val pairReveal get() = msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub"))
-
-    /** A session that has shown the code (state Revealed) and holds the pairing lock. */
-    private fun revealed(window: PairingWindow): ControlSession = session(window = window).also {
-        assertEquals(listOf("pair_pub"), pairStart(it).types())
-        assertTrue(it.onMessage(pairReveal, t0).single() is ShowCode)
-    }
+    // ---- the code entry never outlives its session; one pairing connection at a time ----
 
     private fun assertHidesThenCloses(out: List<SessionAction>) {
-        assertEquals(1, out.count { it == SessionAction.HideCode })
-        assertTrue(out.indexOf(SessionAction.HideCode) < out.indexOf(Close))
+        assertEquals(1, out.count { it == HideCode })
+        assertTrue(out.indexOf(HideCode) < out.indexOf(Close))
         assertEquals(Close, out.last())
     }
 
     @Test
-    fun codeHiddenOnEveryClosingMessage() {
+    fun codeEntryHiddenOnEveryClosingMessage() {
         val bad = Vectors.exBytes("mac_pc").also { it[0] = (it[0].toInt() xor 1).toByte() }
         val closing = listOf(
             auth(mac = Hex.encode(bad)), // auth_fail
             startMsg, // known type out of place
             msg("pair_start", "pc_id" to "x", "pc_name" to "y", "pc_commit" to Vectors.ex("commit")), // repeated
-            msg("pair_reveal", "pc_pub" to Vectors.ex("pc_pub")), // out of order
-            msg("pair_confirm"), // malformed
+            pairReveal, // out of order
+            msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), // the PC may not confirm
+            msg("pair_ok"), // out of order and malformed
         )
         for (m in closing) {
             val window = openWindow()
-            val s = revealed(window)
+            val s = asking(window)
             assertHidesThenCloses(s.onMessage(m, t0))
             // The lock is free again for another connection.
             assertEquals(m.toString(), listOf("pair_pub"), pairStart(session(window = window)).types())
@@ -411,25 +514,30 @@ class ControlSessionTest {
     }
 
     @Test
-    fun codeHiddenOnSuccessfulAuth() {
+    fun codeEntryHiddenOnSuccessfulAuth() {
         val window = openWindow()
-        val s = revealed(window)
+        val s = asking(window, Store(StoredPairing(pcId, pcName, secret)))
         val out = s.onMessage(auth(), t0)
-        assertEquals(SessionAction.HideCode, out.first())
+        assertEquals(HideCode, out.first())
         assertEquals(listOf("auth_ok"), out.types())
         assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
     }
 
     @Test
-    fun onClosedHidesCodeAndReleasesLock() {
+    fun onClosedHidesCodeEntryAndReleasesLock() {
         val window = openWindow()
-        val s = revealed(window)
-        assertEquals(listOf<SessionAction>(SessionAction.HideCode), s.onClosed())
+        val s = asking(window)
+        assertEquals(listOf<SessionAction>(HideCode), s.onClosed())
         assertEquals(emptyList<SessionAction>(), s.onClosed()) // idempotent
         assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
         // A session that never paired has nothing to hide.
         assertEquals(emptyList<SessionAction>(), session().onClosed())
         assertEquals(emptyList<SessionAction>(), authed().onClosed())
+        // Also while waiting for pair_ok.
+        val w2 = openWindow()
+        val confirming = asking(w2).also { it.onCodeEntered(code, t0) }
+        assertEquals(listOf<SessionAction>(HideCode), confirming.onClosed())
+        assertEquals(listOf("pair_pub"), pairStart(session(window = w2)).types())
     }
 
     @Test
@@ -449,18 +557,10 @@ class ControlSessionTest {
         val out = pairStart(session(window = window))
         assertEquals(listOf("pair_refused"), out.types())
         assertEquals(Close, out.last())
-        // The first pairing is unaffected and completes.
-        assertTrue(first.onMessage(pairReveal, t0).single() is ShowCode)
+        // The first pairing is unaffected and proceeds.
+        assertTrue(first.onMessage(pairReveal, t0).single() is AskCode)
         first.onClosed()
         // Lock released: a new connection may pair.
-        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
-    }
-
-    @Test
-    fun lockReleasedAfterBadConfirm() {
-        val window = openWindow()
-        val s = revealed(window)
-        s.onMessage(msg("pair_confirm", "mac" to "00".repeat(32)), t0)
         assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
     }
 
@@ -473,11 +573,11 @@ class ControlSessionTest {
         assertEquals(63, name.length)
         val s = session(window = openWindow())
         s.onMessage(msg("pair_start", "pc_id" to "p", "pc_name" to "lap\u0007top", "pc_commit" to Vectors.ex("commit")), t0)
-        assertEquals(ShowCode(Vectors.ex("code"), "laptop"), s.onMessage(pairReveal, t0).single())
+        assertEquals(AskCode("laptop"), s.onMessage(pairReveal, t0).single())
     }
 
     @Test
-    fun sessionThatLostTheLockCannotShowACode() {
+    fun sessionThatLostTheLockCannotAskForACode() {
         val window = openWindow()
         val a = session(window = window)
         assertEquals(listOf("pair_pub"), pairStart(a).types())
@@ -489,21 +589,28 @@ class ControlSessionTest {
         val out = a.onMessage(pairReveal, t0 + 2)
         assertEquals(listOf("pair_abort"), out.types())
         assertEquals(Close, out.last())
-        assertTrue(out.none { it is ShowCode })
+        assertTrue(out.none { it is AskCode })
         // b still holds the lock and proceeds.
-        assertTrue(b.onMessage(pairReveal, t0 + 3).single() is ShowCode)
+        assertTrue(b.onMessage(pairReveal, t0 + 3).single() is AskCode)
     }
 
     @Test
-    fun confirmRequiresTheLock() {
+    fun codeEntryAndPairOkRequireTheLock() {
         val window = openWindow()
-        val a = revealed(window)
+        val a = asking(window)
         window.open(t0 + 1) // reopening drops the owner
-        val out = a.onMessage(msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), t0 + 2)
-        assertTrue(out.none { it is SavePairing })
+        val out = a.onCodeEntered(code, t0 + 2)
+        assertTrue(out.replies().none { it.getString("t") == "pair_confirm" })
         assertEquals(listOf("pair_abort"), out.types())
-        assertTrue(out.contains(SessionAction.HideCode))
+        assertTrue(out.contains(HideCode))
         assertEquals(Close, out.last())
+
+        val w2 = openWindow()
+        val b = asking(w2).also { it.onCodeEntered(code, t0) }
+        w2.open(t0 + 1)
+        val ok = b.onMessage(pairOk(), t0 + 2)
+        assertTrue(ok.none { it is SavePairing })
+        assertEquals(listOf("pair_abort"), ok.types())
     }
 
     @Test

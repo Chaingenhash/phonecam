@@ -35,6 +35,9 @@ import java.net.Socket
  *   every new controller.
  * - Admission ([ConnectionPolicy]): at most 4 unauthenticated connections per
  *   source IP; at 16 the oldest unauthenticated, non-pairing one is evicted.
+ * - The session reads the stored pairing when a PC authenticates, so a pairing
+ *   saved (or forgotten) after a connection opened applies to it.
+ * - [enterCode] passes the code the user typed to the session asking for it.
  * - Every connection ends with [ControlSession.onClosed]; a Throwable from one
  *   client never reaches the app.
  */
@@ -151,6 +154,16 @@ class ControlServer(
 
     /** Close every connection (Forget PC: no session may keep the old secret). */
     fun closeAll() = closeAllExcept(null)
+
+    /**
+     * The user typed [code] on the phone: hand it to the session asking for it
+     * (at most one: the pairing lock). Does network I/O: not on the main thread.
+     */
+    fun enterCode(code: String) {
+        val p = synchronized(lock) { peers.toList() }.firstOrNull { !it.closed && it.pairing }
+        p?.call { s -> s.onCodeEntered(code, nowMs()).also { p.pairing = s.isPairing } }
+            ?: Log.i(TAG, "control: a code was typed but no pairing is waiting for one")
+    }
 
     /** Re-read [cameraProvider] into every session (after the camera changed). */
     fun refreshCamera() {
