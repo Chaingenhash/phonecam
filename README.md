@@ -86,5 +86,5 @@ ffplay -protocol_whitelist file,udp,rtp -fflags nobuffer -flags low_delay docs/d
 cd receiver && cargo test && cargo clippy --all-targets
 # needs /dev/video10, v4l2-ctl (v4l-utils), and no receiver running:
 PHONECAM_TEST_DEVICE=/dev/video10 cargo test --test loopback_hw -- --ignored
-cd android && ./gradlew testDebugUnitTest
+cd ../android && ./gradlew testDebugUnitTest
 ```
