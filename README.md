@@ -141,6 +141,31 @@ cd android && ./gradlew installDebug
 
 On MIUI/HyperOS phones an "Install via USB" prompt appears on the phone: tap **Install**.
 
+### Release build (APK to hand to others)
+
+A release APK is signed with your own key. Create it once (keep the passwords somewhere safe):
+
+```bash
+mkdir -p ~/.config/phonecam
+keytool -genkeypair -keystore ~/.config/phonecam/release.jks -alias phonecam \
+  -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=phonecam"
+```
+
+Then add to `~/.gradle/gradle.properties` (not to the repo):
+
+```properties
+phonecamReleaseStoreFile=/home/<you>/.config/phonecam/release.jks
+phonecamReleaseStorePassword=...
+phonecamReleaseKeyAlias=phonecam
+phonecamReleaseKeyPassword=...
+```
+
+Build: `cd android && ./gradlew assembleRelease` → `android/app/build/outputs/apk/release/phonecam-<version>.apk`. Without the properties the release build stops with a message naming them; debug builds never need them.
+
+**Back up `release.jks` and its passwords** (e.g. in a password manager). Android only installs an update signed with the same key: without it, anyone who has your APK must uninstall it (and pair again) before installing a newer one.
+
+The debug build installs as a separate app, "phonecam (debug)", so both can be on the same phone; each is paired on its own.
+
 Open **phonecam** on the phone and grant **Camera** and **Notifications** when asked. The app enters ready mode: a foreground service listens for the PC on TCP port 5005 and advertises itself over mDNS (`_phonecam._tcp`); the camera stays closed until the paired PC asks for video. A notification shows the state: "Not paired", "Ready" or "Streaming to <PC>". Open the app once after every phone reboot (Android only lets a camera service start while the app is visible).
 
 To pair, tap **Pair new PC** (pairing mode lasts 2 minutes), run `phonecam pair` on the PC and type the 6-digit code it prints into the phone, then tap **Pair**. **Forget PC** removes the pairing.

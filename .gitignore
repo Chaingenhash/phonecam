@@ -3,3 +3,7 @@
 /android/build
 /android/app/build
 /android/local.properties
+
+# Release signing keys never go into the repo
+*.jks
+*.keystore

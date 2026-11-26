@@ -20,7 +20,8 @@
     <!-- No Auto Backup: the pairing secret must never leave the device. -->
     <application
         android:allowBackup="false"
-        android:label="phonecam">
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name">
         <activity
             android:name=".MainActivity"
             android:exported="true"

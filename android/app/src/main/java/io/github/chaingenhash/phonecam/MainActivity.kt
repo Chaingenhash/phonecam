@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var codeButton: Button
     private lateinit var setupView: LinearLayout
     private lateinit var lastBootView: TextView
+    private lateinit var versionView: TextView
     private var shownRows: List<SetupRow>? = null
     private val isMiui by lazy { miuiVersion().isNotEmpty() }
     /** The code request currently on screen (to reset the field when a new one appears). */
@@ -94,6 +95,10 @@ class MainActivity : Activity() {
         }
         setupView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, pad, 0, 0) }
         lastBootView = TextView(this).apply { setPadding(0, pad / 2, 0, 0) }
+        versionView = TextView(this).apply {
+            setPadding(0, pad, 0, 0)
+            text = "phonecam ${BuildConfig.VERSION_NAME}"
+        }
         setContentView(ScrollView(this).apply {
             // Android 15+ draws edge-to-edge for targetSdk 35: content starts under the status
             // and app bars. Keep it below the bars (and clear of the navigation bar).
@@ -108,7 +113,7 @@ class MainActivity : Activity() {
                 setPadding(pad, pad, pad, pad)
                 addView(statusView); addView(pairedView); addView(pairButton); addView(forgetButton)
                 addView(codeLabel); addView(codeInput); addView(codeButton)
-                addView(setupView); addView(lastBootView)
+                addView(setupView); addView(lastBootView); addView(versionView)
             })
         })
         handleIntent(intent, launch = true)

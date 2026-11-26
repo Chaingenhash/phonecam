@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Camera glyph inside the adaptive-icon safe zone (centre 66 of 108 dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- body with the viewfinder bump -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,40 L45,40 L48,35 L60,35 L63,40 L72,40 Q76,40 76,44 L76,70 Q76,74 72,74 L36,74 Q32,74 32,70 L32,44 Q32,40 36,40 Z" />
+    <!-- lens ring -->
+    <path
+        android:fillColor="#1F2A44"
+        android:pathData="M54,46 A11,11 0 1,1 53.99,46 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,51 A6,6 0 1,1 53.99,51 Z" />
+</vector>
