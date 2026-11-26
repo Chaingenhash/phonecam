@@ -51,6 +51,7 @@ pub struct Pipeline<S: FrameSink> {
     last_rtp: Option<Instant>,
     last_placeholder: Option<Instant>,
     last_error_log: Option<Instant>,
+    last_written_rtp_ts: Option<u32>,
     stats: PipelineStats,
 }
 
@@ -68,6 +69,7 @@ impl<S: FrameSink> Pipeline<S> {
             last_rtp: None,
             last_placeholder: None,
             last_error_log: None,
+            last_written_rtp_ts: None,
             stats: PipelineStats::default(),
         })
     }
@@ -96,6 +98,7 @@ impl<S: FrameSink> Pipeline<S> {
                 self.sink.write_frame(&self.out)?;
                 self.stats.frames_written += 1;
                 self.last_frame = Some(now);
+                self.last_written_rtp_ts = Some(au.timestamp);
             }
             Ok(false) => {}
             Err(e) => {
@@ -135,6 +138,11 @@ impl<S: FrameSink> Pipeline<S> {
             self.last_placeholder = Some(now);
         }
         Ok(())
+    }
+
+    /// RTP timestamp of the access unit behind the last decoded frame written.
+    pub fn last_written_rtp_ts(&self) -> Option<u32> {
+        self.last_written_rtp_ts
     }
 
     pub fn sink(&self) -> &S {

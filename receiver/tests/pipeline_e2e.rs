@@ -192,3 +192,16 @@ fn sink_error_propagates() {
     let mut p = Pipeline::new(cfg(64, 48), FailSink).unwrap();
     assert!(p.on_tick(Instant::now()).is_err());
 }
+
+#[test]
+fn pipeline_reports_rtp_ts() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(cfg(320, 240), VecSink::default()).unwrap();
+    assert_eq!(p.last_written_rtp_ts(), None);
+    for (i, frame) in datagrams(320, 240, 3).iter().enumerate() {
+        for d in frame {
+            p.on_datagram(d, ms(t0, i as u64 * 33)).unwrap();
+        }
+        assert_eq!(p.last_written_rtp_ts(), Some(i as u32 * 3000));
+    }
+}
