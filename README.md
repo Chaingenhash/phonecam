@@ -100,7 +100,7 @@ noise_reduction = "minimal"  # off | fast | hq | minimal        [minimal]
 sharpness = 4           # 0..6, Qualcomm phones only (ignored elsewhere) [4]
 ```
 
-The phone skips any camera setting its camera does not support. Unknown keys in `[camera]` stop the daemon with an error, so typos don't go unnoticed.
+The phone skips any camera setting its camera does not support. Unknown keys or sections anywhere in the file stop the daemon with an error, so typos don't go unnoticed.
 
 If the phone is never found (mDNS blocked by the network or the firewall), set `phone` to its IP address. Restart the daemon after editing.
 

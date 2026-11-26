@@ -27,6 +27,8 @@ use crate::control::proto::CameraSettings;
 pub const DEFAULT_CONTROL_PORT: u16 = 5005;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// Unknown keys and sections are errors, so a typo never silently drops a setting.
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -154,6 +156,18 @@ mod tests {
             "[camera]\nedge = \"high\"\n",
         ] {
             let p = tmp("camtypo").join("config.toml");
+            std::fs::write(&p, bad).unwrap();
+            assert!(load_config(&p).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn config_unknown_top_level_key_is_an_error() {
+        for bad in [
+            "[Camera]\nedge = \"off\"\n",
+            "bitrat = 8000000\n",
+        ] {
+            let p = tmp("toptypo").join("config.toml");
             std::fs::write(&p, bad).unwrap();
             assert!(load_config(&p).is_err(), "{bad}");
         }
