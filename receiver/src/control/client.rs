@@ -108,13 +108,13 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn hex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex32(s: &str) -> Option<[u8; 32]> {
     let mut b = [0u8; 32];
     hex::decode_to_slice(s, &mut b).ok().map(|_| b)
 }
 
 /// Read one message, mapping a read timeout to `TimedOut`.
-fn read_timed(r: &mut impl io::Read) -> io::Result<Msg> {
+pub(crate) fn read_timed(r: &mut impl io::Read) -> io::Result<Msg> {
     read_msg(r).map_err(|e| match e.kind() {
         io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::TimedOut, "read timed out"),
         _ => e,
@@ -125,9 +125,9 @@ fn read_timed(r: &mut impl io::Read) -> io::Result<Msg> {
 /// passed. Before each underlying read the socket's read timeout is set to the
 /// time left, so a peer trickling bytes (or flooding ignorable frames) cannot
 /// stretch the handshake beyond the deadline.
-struct DeadlineReader<'a> {
-    inner: &'a mut BufReader<TcpStream>,
-    deadline: Instant,
+pub(crate) struct DeadlineReader<'a> {
+    pub(crate) inner: &'a mut BufReader<TcpStream>,
+    pub(crate) deadline: Instant,
 }
 
 impl io::Read for DeadlineReader<'_> {

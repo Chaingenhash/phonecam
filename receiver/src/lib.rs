@@ -1,6 +1,8 @@
+pub mod config;
 pub mod control;
 pub mod decode;
 pub mod depacketize;
+pub mod discovery;
 pub mod latency;
 pub mod ondemand;
 pub mod packetize;
