@@ -7,6 +7,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Handler
@@ -131,6 +133,7 @@ class CameraStreamer(
         if (!hasFixedFpsRange(ranges?.map { it.lower to it.upper }, cfg.fps)) {
             Log.w(TAG, "camera: no fixed [${cfg.fps},${cfg.fps}] AE range advertised; the request may be rejected or frame rate may vary")
         }
+        val tuning = resolveCameraTuning(mgr.getCameraCharacteristics(id))
         mgr.openCamera(id, camExecutor, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 if (stopped) { device.close(); return }
@@ -147,8 +150,9 @@ class CameraStreamer(
                                     val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                         addTarget(enc.inputSurface)
                                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
+                                        applyTuning(this, tuning)
                                     }.build()
-                                    s.setRepeatingRequest(req, null, camHandler)
+                                    s.setRepeatingRequest(req, AppliedTuningLogger(), camHandler)
                                     Log.i(TAG, "camera: capturing")
                                 } catch (e: Exception) {
                                     fail("camera: cannot start capture: $e")
@@ -174,12 +178,55 @@ class CameraStreamer(
         })
     }
 
+    /** What of [StreamConfig.tuning] this camera supports; logs each skipped setting. */
+    private fun resolveCameraTuning(chars: CameraCharacteristics): ResolvedTuning {
+        val sharpRange = try { chars.get(SHARPNESS_RANGE) } catch (e: Exception) { null }
+        val r = resolveTuning(
+            cfg.tuning,
+            chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+            chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+            sharpRange,
+        )
+        Log.i(TAG, "camera: tuning requested ${cfg.tuning}, applying $r")
+        if (r.edgeMode == null) Log.i(TAG, "camera: edge mode ${cfg.tuning.edgeMode} not supported, using template")
+        if (r.noiseReductionMode == null) Log.i(TAG, "camera: noise reduction ${cfg.tuning.noiseReductionMode} not supported, using template")
+        if (r.sharpness == null) Log.i(TAG, "camera: sharpness not supported, using template")
+        return r
+    }
+
+    private fun applyTuning(b: CaptureRequest.Builder, r: ResolvedTuning) {
+        r.edgeMode?.let { b.set(CaptureRequest.EDGE_MODE, it) }
+        r.noiseReductionMode?.let { b.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+        r.sharpness?.let {
+            try { b.set(SHARPNESS, it) } catch (e: Exception) { Log.w(TAG, "camera: cannot set sharpness: $e") }
+        }
+    }
+
+    /** Logs what the camera actually applied, once, about a second into the stream. */
+    private class AppliedTuningLogger : CameraCaptureSession.CaptureCallback() {
+        private var seen = 0
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (seen++ != 30) return
+            val sharp = try { result.get(SHARPNESS_RESULT) } catch (e: Exception) { null }
+            Log.i(TAG, "camera: applied edge=${result.get(CaptureResult.EDGE_MODE)} " +
+                "nr=${result.get(CaptureResult.NOISE_REDUCTION_MODE)} sharpness=$sharp " +
+                "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} exposure_ns=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}")
+        }
+    }
+
     private fun fail(msg: String) {
         Log.e(TAG, msg)
         if (!stopped) onFatal(msg)
     }
 
-    private companion object { const val TAG = "phonecam" }
+    private companion object {
+        const val TAG = "phonecam"
+        // Qualcomm vendor tags (absent on other HALs; get/set may throw there).
+        private const val SHARPNESS_TAG = "org.codeaurora.qcamera3.sharpness.strength"
+        val SHARPNESS_RANGE = CameraCharacteristics.Key("org.codeaurora.qcamera3.sharpness.range", IntArray::class.java)
+        val SHARPNESS = CaptureRequest.Key(SHARPNESS_TAG, Int::class.javaObjectType)
+        val SHARPNESS_RESULT = CaptureResult.Key(SHARPNESS_TAG, Int::class.javaObjectType)
+    }
 }
 
 /** The back camera with the largest pixel array (the main lens). */

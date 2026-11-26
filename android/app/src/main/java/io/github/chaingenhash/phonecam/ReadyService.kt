@@ -201,8 +201,8 @@ class ReadyService : Service() {
         stopStreamer()
         cameraState = null
         server.refreshCamera()
-        Log.i(TAG, "ready: start ${req.width}x${req.height}@${req.fps} ${req.bitrate} bps -> ${req.peerIp}:${req.udpPort}")
-        val cfg = StreamConfig(req.peerIp, req.udpPort, req.width, req.height, req.fps, req.bitrate)
+        Log.i(TAG, "ready: start ${req.width}x${req.height}@${req.fps} ${req.bitrate} bps ${req.tuning} -> ${req.peerIp}:${req.udpPort}")
+        val cfg = StreamConfig(req.peerIp, req.udpPort, req.width, req.height, req.fps, req.bitrate, req.tuning)
         acquireWakeLock()
         try {
             streamer = CameraStreamer(

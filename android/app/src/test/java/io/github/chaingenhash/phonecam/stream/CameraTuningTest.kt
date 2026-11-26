@@ -27,4 +27,24 @@ class CameraTuningTest {
         assertEquals(3, warnings.size)
         assertEquals(CameraTuning(), CameraTuning.fromJson(JSONObject("""{"sharpness":"high","edge":null}""")))
     }
+
+    @Test
+    fun supportedValuesPassThrough() {
+        assertEquals(
+            ResolvedTuning(2, 3, 4),
+            resolveTuning(CameraTuning(), intArrayOf(1, 2, 0, 3), intArrayOf(0, 1, 2, 3, 4), intArrayOf(0, 6)),
+        )
+    }
+
+    @Test
+    fun missingCapabilitiesLeaveTemplate() {
+        assertEquals(ResolvedTuning(null, null, null), resolveTuning(CameraTuning(), null, null, null))
+        assertEquals(ResolvedTuning(null, 3, null), resolveTuning(CameraTuning(), intArrayOf(0, 1), intArrayOf(3), intArrayOf(0)))
+    }
+
+    @Test
+    fun sharpnessClampedToRange() {
+        assertEquals(2, resolveTuning(CameraTuning(sharpness = 4), null, null, intArrayOf(0, 2)).sharpness)
+        assertEquals(1, resolveTuning(CameraTuning(sharpness = 0), null, null, intArrayOf(1, 6)).sharpness)
+    }
 }

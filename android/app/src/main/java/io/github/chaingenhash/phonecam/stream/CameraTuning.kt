@@ -51,3 +51,17 @@ data class CameraTuning(
         }
     }
 }
+
+/** What to put in the capture request; `null` = leave the template's value. */
+data class ResolvedTuning(val edgeMode: Int?, val noiseReductionMode: Int?, val sharpness: Int?)
+
+/**
+ * Keeps each requested mode only if the camera advertises it; clamps sharpness to the vendor
+ * range `[min, max]` (null when the camera has no such range, i.e. not a Qualcomm HAL).
+ */
+fun resolveTuning(t: CameraTuning, edgeModes: IntArray?, nrModes: IntArray?, sharpRange: IntArray?): ResolvedTuning =
+    ResolvedTuning(
+        edgeMode = t.edgeMode.takeIf { edgeModes?.contains(it) == true },
+        noiseReductionMode = t.noiseReductionMode.takeIf { nrModes?.contains(it) == true },
+        sharpness = sharpRange?.takeIf { it.size == 2 && it[0] <= it[1] }?.let { t.sharpness.coerceIn(it[0], it[1]) },
+    )

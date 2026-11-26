@@ -7,4 +7,5 @@ data class StreamConfig(
     val height: Int = 720,
     val fps: Int = 30,
     val bitrate: Int = 4_000_000,
+    val tuning: CameraTuning = CameraTuning(),
 )
