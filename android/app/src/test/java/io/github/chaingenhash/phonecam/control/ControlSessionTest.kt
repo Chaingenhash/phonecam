@@ -7,6 +7,7 @@ import io.github.chaingenhash.phonecam.control.SessionAction.AskCode
 import io.github.chaingenhash.phonecam.control.SessionAction.HideCode
 import io.github.chaingenhash.phonecam.control.SessionAction.StartCamera
 import io.github.chaingenhash.phonecam.control.SessionAction.StopCamera
+import io.github.chaingenhash.phonecam.stream.CameraTuning
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -181,6 +182,29 @@ class ControlSessionTest {
         // Different parameters: restart.
         val other = JSONObject(startMsg.toString()).put("bitrate", 2_000_000)
         assertEquals(listOf<SessionAction>(StartCamera(1280, 720, 30, 2_000_000, 5004, peer)), s.onMessage(other, t0 + 40))
+    }
+
+    @Test
+    fun startCarriesCameraTuning() {
+        val m = JSONObject(startMsg.toString()).put("camera", JSONObject().put("sharpness", 2))
+        assertEquals(
+            listOf<SessionAction>(StartCamera(1280, 720, 30, 4_000_000, 5004, peer, CameraTuning(sharpness = 2))),
+            authed().onMessage(m, t0 + 20),
+        )
+    }
+
+    @Test
+    fun cameraChangeRestartsStream() {
+        val s = authed()
+        assertEquals(listOf<SessionAction>(StartCamera(1280, 720, 30, 4_000_000, 5004, peer)), s.onMessage(startMsg, t0 + 20))
+        s.onCameraStarted(0x12345678, "monotonic")
+        val fast = JSONObject(startMsg.toString()).put("camera", JSONObject().put("edge", "fast"))
+        assertEquals(
+            listOf<SessionAction>(StartCamera(1280, 720, 30, 4_000_000, 5004, peer, CameraTuning(edgeMode = 1))),
+            s.onMessage(fast, t0 + 30),
+        )
+        s.onCameraStarted(0x12345679, "monotonic")
+        assertEquals(emptyList<SessionAction>(), s.onMessage(fast, t0 + 40))
     }
 
     @Test

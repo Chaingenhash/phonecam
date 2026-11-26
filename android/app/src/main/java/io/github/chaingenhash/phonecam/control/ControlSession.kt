@@ -3,6 +3,7 @@ package io.github.chaingenhash.phonecam.control
 import org.json.JSONException
 import org.json.JSONObject
 import java.security.SecureRandom
+import io.github.chaingenhash.phonecam.stream.CameraTuning
 
 /** What the server/service must do after feeding a message to a [ControlSession]. */
 sealed interface SessionAction {
@@ -24,6 +25,8 @@ sealed interface SessionAction {
         val bitrate: Int,
         val udpPort: Int,
         val peerIp: String,
+        /** Image quality; part of equality, so a changed setting restarts the stream. */
+        val tuning: CameraTuning = CameraTuning(),
     ) : SessionAction
 
     data object StopCamera : SessionAction
@@ -328,6 +331,7 @@ class ControlSession(
             bitrate = positive("bitrate"),
             udpPort = positive("udp_port", 65535),
             peerIp = peerIp,
+            tuning = CameraTuning.fromJson(msg.optJSONObject("camera")),
         )
         // Same parameters (and destination) while streaming: no-op, video never stopped.
         if (camera?.start == req) return emptyList()
