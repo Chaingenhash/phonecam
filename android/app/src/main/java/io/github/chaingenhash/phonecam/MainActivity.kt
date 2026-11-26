@@ -31,6 +31,7 @@ import android.widget.ScrollView
 import android.provider.Settings
 import android.os.PowerManager
 import android.net.Uri
+import android.view.WindowInsets
 
 /**
  * Status line, paired PC, **Pair new PC** (2-min pairing mode: once a PC runs
@@ -94,6 +95,14 @@ class MainActivity : Activity() {
         setupView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, pad, 0, 0) }
         lastBootView = TextView(this).apply { setPadding(0, pad / 2, 0, 0) }
         setContentView(ScrollView(this).apply {
+            // Android 15+ draws edge-to-edge for targetSdk 35: content starts under the status
+            // and app bars. Keep it below the bars (and clear of the navigation bar).
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val appBar = if (actionBar?.isShowing == true) actionBarHeight() else 0
+                v.setPadding(bars.left, bars.top + appBar, bars.right, bars.bottom)
+                insets
+            }
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(pad, pad, pad, pad)
@@ -222,6 +231,14 @@ class MainActivity : Activity() {
             left != null -> "Pairing mode: run  phonecam pair  on the PC"
             else -> ""
         }
+    }
+
+    /** Height of the theme's app bar (it overlaps the content when drawing edge-to-edge). */
+    private fun actionBarHeight(): Int {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.actionBarSize, tv, true)) {
+            TypedValue.complexToDimensionPixelSize(tv.data, resources.displayMetrics)
+        } else 0
     }
 
     /** Start-at-boot checklist; rows rebuilt only when they change. */
