@@ -138,6 +138,8 @@ const _: () = assert!(size_of::<V4l2Event>() == 136);
 
 /// `V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1`, v4l2loopback 0.15.4.
 const V4L2_EVENT_PRI_CLIENT_USAGE: u32 = 0x10E0_0001;
+/// Deliver an event with the current state right after subscribing.
+const V4L2_EVENT_SUB_FL_SEND_INITIAL: u32 = 1;
 const VIDIOC_SUBSCRIBE_EVENT: libc::c_ulong = iow(b'V', 90, size_of::<V4l2EventSubscription>());
 const VIDIOC_DQEVENT: libc::c_ulong = ior(b'V', 89, size_of::<V4l2Event>());
 
@@ -146,14 +148,16 @@ fn usage_count(ev: &V4l2Event) -> u32 {
     u32::from_ne_bytes([ev.u.0[0], ev.u.0[1], ev.u.0[2], ev.u.0[3]])
 }
 
-/// Blocks forever, logging v4l2loopback client-usage events (count 1 while a
-/// consumer is streaming, 0 otherwise). Returns only on error.
-pub fn watch_client_usage(dev: &File) -> anyhow::Result<()> {
+/// Blocks forever, calling `on_count` with each v4l2loopback client-usage
+/// event (count 1 while a consumer is streaming, 0 otherwise). Subscribes with
+/// `V4L2_EVENT_SUB_FL_SEND_INITIAL`, so the first call reports the current
+/// state. Returns only on error.
+pub fn watch_client_usage(dev: &File, mut on_count: impl FnMut(u32)) -> anyhow::Result<()> {
     let fd = dev.as_raw_fd();
     let sub = V4l2EventSubscription {
         type_: V4L2_EVENT_PRI_CLIENT_USAGE,
         id: 0,
-        flags: 0,
+        flags: V4L2_EVENT_SUB_FL_SEND_INITIAL,
         reserved: [0; 5],
     };
     // SAFETY: valid fd; `sub` is a live repr(C) struct of the size the ioctl encodes.
@@ -198,7 +202,7 @@ pub fn watch_client_usage(dev: &File) -> anyhow::Result<()> {
             return Err(e).context("VIDIOC_DQEVENT failed");
         }
         if ev.type_ == V4L2_EVENT_PRI_CLIENT_USAGE {
-            log::info!("client usage: count={}", usage_count(&ev));
+            on_count(usage_count(&ev));
         }
     }
 }

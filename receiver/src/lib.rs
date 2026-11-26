@@ -1,5 +1,6 @@
 pub mod config;
 pub mod control;
+pub mod daemon;
 pub mod decode;
 pub mod depacketize;
 pub mod discovery;
@@ -9,4 +10,5 @@ pub mod packetize;
 pub mod pipeline;
 pub mod rtp;
 pub mod sink;
+pub mod status;
 pub mod yuv;

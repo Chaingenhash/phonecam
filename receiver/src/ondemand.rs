@@ -67,6 +67,16 @@ impl OnDemand {
         self.start_sent = false;
     }
 
+    /// The phone reports a stream while no consumer is active (e.g. one left
+    /// running across a daemon restart): stop it after the grace period
+    /// unless a consumer appears. Does nothing if a consumer is active or a
+    /// stop is already scheduled or sent.
+    pub fn arm_idle_stop(&mut self, now: Instant) {
+        if !self.consumer_active && self.stop_at.is_none() && !self.stop_sent {
+            self.stop_at = Some(now + self.grace);
+        }
+    }
+
     /// `requested == false` (error or phone-side stop) blocks auto-start
     /// until the next usage 0 -> 1 or a manual start.
     pub fn on_phone_stopped(&mut self, requested: bool) {
@@ -284,6 +294,32 @@ mod tests {
         m.on_session(false);
         m.on_session(true);
         assert_eq!(m.poll(t + s(30)), None);
+    }
+
+    #[test]
+    fn leftover_stream_is_stopped_after_grace() {
+        let (mut m, t) = ready();
+        m.on_usage(0, t);
+        m.on_phone_started();
+        m.arm_idle_stop(t);
+        assert_eq!(m.poll(t + s(9)), None);
+        assert_eq!(m.poll(t + s(10)), Some(Command::Stop));
+        // Re-arming after the stop went out does not send another.
+        m.arm_idle_stop(t + s(10));
+        assert_eq!(m.poll(t + s(30)), None);
+    }
+
+    #[test]
+    fn arm_idle_stop_ignored_with_consumer_or_pending_stop() {
+        let (mut m, t) = ready();
+        m.on_usage(1, t);
+        assert_eq!(m.poll(t), Some(Command::Start));
+        m.on_phone_started();
+        m.arm_idle_stop(t);
+        assert_eq!(m.poll(t + s(60)), None);
+        m.on_usage(0, t + s(60));
+        m.arm_idle_stop(t + s(65)); // keeps the earlier deadline
+        assert_eq!(m.poll(t + s(70)), Some(Command::Stop));
     }
 
     #[test]

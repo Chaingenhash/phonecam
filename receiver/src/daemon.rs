@@ -1,0 +1,999 @@
+//! The daemon: on-demand streaming, discovery, the control session with
+//! reconnection, latency, and the UDP source filter.
+//!
+//! [`DaemonCore`] holds all decisions and does no I/O: inputs go in through
+//! [`DaemonCore::handle`] / [`DaemonCore::tick`] with the current time, and
+//! [`Action`]s come out. [`spawn`] / [`run`] are the thin I/O shell around it:
+//!
+//! - **video thread**: UDP → [`Pipeline`] → sink (Plan 1), dropping datagrams
+//!   whose source is not the authenticated phone. It never blocks on control:
+//!   frame times and stats go out with `try_send`, and source changes come in
+//!   with `try_recv`.
+//! - **control thread**: owns the core and the [`SessionHandle`], and carries
+//!   out actions. Each `Connect` runs `connect_session` on its own thread.
+//! - **discovery** (mDNS browse) and the **usage watcher** feed inputs.
+//!
+//! Every input reaches the control thread through one bounded queue.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use log::{debug, info, warn};
+
+use crate::control::client::{connect_session, SessionEvent, SessionHandle};
+use crate::control::pairing::{load_pairing, Pairing};
+use crate::control::proto::Msg;
+use crate::discovery::{browse, PhoneEndpoint};
+use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
+use crate::ondemand::{Command, OnDemand};
+use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats};
+use crate::sink::{watch_client_usage, FrameSink, LoopbackSink};
+use crate::status::{StatusReply, StatusRequest, StatusSnapshot};
+
+/// Wait before reconnect attempt n (1-based); the last value is the cap.
+pub const BACKOFF: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// The phone keeps streaming this long to the IP of a lost controller, so the
+/// source filter stays open that long after a session ends.
+pub const ORPHAN_WINDOW: Duration = Duration::from_secs(10);
+
+const STATS_EVERY: Duration = Duration::from_secs(5);
+/// About 0.5 s of a 1080p stream at 8 Mbit/s: enough to ride out a scheduling
+/// hiccup, small enough that a backlog is dropped rather than shown late.
+const RCVBUF_BYTES: libc::c_int = 512 * 1024;
+/// Control-thread input queue. Frame times are ~30/s; when the queue is full
+/// the video thread drops them rather than wait.
+const INPUT_QUEUE: usize = 1024;
+/// Control-thread wake-up interval when no input arrives (timers).
+const TICK: Duration = Duration::from_millis(100);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct DaemonConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub udp_port: u16,
+    /// Keep streaming this long after the last consumer leaves.
+    pub grace: Duration,
+    /// Config `phone = "ip[:port]"`: connect there instead of using mDNS.
+    pub phone_override: Option<SocketAddr>,
+    pub pairing_path: PathBuf,
+    /// UDP bind address (Plan 1 `--bind`).
+    pub bind: IpAddr,
+    /// Log every client-usage event at info level (Plan 1 `--watch-usage`).
+    pub log_usage: bool,
+}
+
+/// The video thread's 5 s summary.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VideoReport {
+    /// Cumulative.
+    pub stats: PipelineStats,
+    /// Mean decode+write time of the frames in the last window.
+    pub mean_decode_write_ms: f64,
+    /// Cumulative datagrams dropped by the source filter.
+    pub foreign: u64,
+}
+
+pub enum DaemonInput {
+    /// Number of consumers streaming from the device.
+    Usage(u32),
+    Endpoint(PhoneEndpoint),
+    Session(SessionEvent),
+    Status(StatusRequest, mpsc::Sender<StatusReply>),
+    /// The last `Action::Connect` failed before authenticating (no `Closed`
+    /// follows). An auth rejection arrives as `Session(AuthRejected)`.
+    ConnectFailed(String),
+    /// A decoded frame was written at `pc_us` (`mono_us`); its RTP timestamp.
+    Frame {
+        pc_us: i64,
+        rtp_ts: u32,
+    },
+    Video(VideoReport),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Open a session to this address (replaces any current one).
+    Connect(SocketAddr),
+    Send(Msg),
+    CloseSession,
+    /// Accept RTP only from this IP; `None` drops everything.
+    AllowSource(Option<IpAddr>),
+    /// A new stream started (new SSRC). The core has already reset its own
+    /// RTP clock; the shell only logs it.
+    ResetRtpClock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conn {
+    Idle,
+    Connecting(SocketAddr),
+    Connected(SocketAddr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PhoneStats {
+    fps: f32,
+    kbps: u32,
+    dropped_aus: u64,
+    battery_c: f32,
+}
+
+pub struct DaemonCore {
+    cfg: DaemonConfig,
+    pairing: Option<Pairing>,
+    od: OnDemand,
+    clock: ClockSync,
+    rtp: RtpClock,
+    rtp_anchored: bool,
+    latency: LatencyStats,
+    conn: Conn,
+    /// Consecutive failed attempts (selects the backoff step).
+    failures: u32,
+    /// The phone answered `auth_fail` (or failed its MAC) since the last success.
+    rejected: bool,
+    next_attempt: Option<Instant>,
+    /// Latest endpoint per phone_id.
+    phones: HashMap<String, PhoneEndpoint>,
+    allowed: Option<IpAddr>,
+    /// When a lost session's source stops being allowed.
+    allowed_until: Option<Instant>,
+    streaming: bool,
+    phone_stats: Option<PhoneStats>,
+    video: Option<VideoReport>,
+    loss_pct: f64,
+    /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
+    base: (Instant, i64),
+    now: Instant,
+}
+
+fn backoff(failures: u32) -> Duration {
+    let i = (failures.max(1) as usize - 1).min(BACKOFF.len() - 1);
+    BACKOFF[i]
+}
+
+impl DaemonCore {
+    pub fn new(cfg: DaemonConfig, pairing: Option<Pairing>) -> Self {
+        Self::with_clock(cfg, pairing, Instant::now(), mono_us())
+    }
+
+    /// `base` and `base_us` name the same moment on the `Instant` clock and
+    /// the `mono_us` clock that frame times and pongs use.
+    pub fn with_clock(
+        cfg: DaemonConfig,
+        pairing: Option<Pairing>,
+        base: Instant,
+        base_us: i64,
+    ) -> Self {
+        Self {
+            od: OnDemand::new(cfg.grace),
+            cfg,
+            pairing,
+            clock: ClockSync::new(),
+            rtp: RtpClock::new(),
+            rtp_anchored: false,
+            latency: LatencyStats::default(),
+            conn: Conn::Idle,
+            failures: 0,
+            rejected: false,
+            next_attempt: None,
+            phones: HashMap::new(),
+            allowed: None,
+            allowed_until: None,
+            streaming: false,
+            phone_stats: None,
+            video: None,
+            loss_pct: 0.0,
+            base: (base, base_us),
+            now: base,
+        }
+    }
+
+    pub fn pairing(&self) -> Option<&Pairing> {
+        self.pairing.as_ref()
+    }
+
+    pub fn handle(&mut self, input: DaemonInput, now: Instant) -> Vec<Action> {
+        self.now = now;
+        let mut acts = Vec::new();
+        match input {
+            DaemonInput::Usage(n) => self.od.on_usage(n, now),
+            DaemonInput::Endpoint(ep) => {
+                self.phones.insert(ep.phone_id.clone(), ep);
+            }
+            DaemonInput::Session(ev) => self.on_session(ev, now, &mut acts),
+            DaemonInput::ConnectFailed(_) => {
+                if let Conn::Connecting(_) = self.conn {
+                    self.conn = Conn::Idle;
+                    let wait = if self.rejected {
+                        BACKOFF[BACKOFF.len() - 1]
+                    } else {
+                        self.failures += 1;
+                        backoff(self.failures)
+                    };
+                    self.next_attempt = Some(now + wait);
+                }
+            }
+            DaemonInput::Status(req, reply) => {
+                let r = match req {
+                    StatusRequest::Status => self.status(),
+                    StatusRequest::Start => {
+                        self.od.on_manual_start();
+                        StatusReply::Ok
+                    }
+                    _ => StatusReply::Error {
+                        msg: "not implemented".into(),
+                    },
+                };
+                let _ = reply.send(r);
+            }
+            DaemonInput::Frame { pc_us, rtp_ts } => self.on_frame(pc_us, rtp_ts),
+            DaemonInput::Video(r) => self.on_video(r),
+        }
+        self.step(now, &mut acts);
+        acts
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        self.now = now;
+        let mut acts = Vec::new();
+        self.step(now, &mut acts);
+        acts
+    }
+
+    fn on_session(&mut self, ev: SessionEvent, now: Instant, acts: &mut Vec<Action>) {
+        match ev {
+            SessionEvent::Authenticated => {
+                let Conn::Connecting(addr) = self.conn else {
+                    return;
+                };
+                self.conn = Conn::Connected(addr);
+                self.failures = 0;
+                self.rejected = false;
+                self.next_attempt = None;
+                self.clock = ClockSync::new();
+                self.od.on_session(true);
+                self.allowed_until = None;
+                self.set_allowed(Some(addr.ip()), acts);
+            }
+            SessionEvent::AuthRejected => {
+                self.session_lost();
+                self.conn = Conn::Idle;
+                self.rejected = true;
+                self.next_attempt = Some(now + BACKOFF[BACKOFF.len() - 1]);
+                self.allowed_until = None;
+                self.set_allowed(None, acts);
+            }
+            SessionEvent::Closed(_) => {
+                if let Conn::Connected(_) = self.conn {
+                    self.session_lost();
+                    self.conn = Conn::Idle;
+                    self.failures = 1;
+                    self.next_attempt = Some(now + backoff(1));
+                    if self.allowed.is_some() {
+                        self.allowed_until = Some(now + ORPHAN_WINDOW);
+                    }
+                }
+            }
+            SessionEvent::Started { .. } => {
+                if let Conn::Connected(_) = self.conn {
+                    self.od.on_phone_started();
+                    self.od.arm_idle_stop(now);
+                    self.streaming = true;
+                    self.rtp.reset();
+                    self.rtp_anchored = false;
+                    acts.push(Action::ResetRtpClock);
+                }
+            }
+            SessionEvent::Stopped { reason } => {
+                self.od.on_phone_stopped(reason == "requested");
+                self.streaming = false;
+            }
+            SessionEvent::PhoneError(_) => {
+                self.od.on_phone_stopped(false);
+                self.streaming = false;
+            }
+            SessionEvent::Pong {
+                pc_send_us,
+                pc_recv_us,
+                phone_us,
+            } => self.clock.on_pong(pc_send_us, pc_recv_us, phone_us),
+            SessionEvent::Stats {
+                fps,
+                kbps,
+                dropped_aus,
+                battery_c,
+            } => {
+                self.phone_stats = Some(PhoneStats {
+                    fps,
+                    kbps,
+                    dropped_aus,
+                    battery_c,
+                })
+            }
+        }
+    }
+
+    fn session_lost(&mut self) {
+        self.od.on_session(false);
+        self.streaming = false;
+        self.phone_stats = None;
+    }
+
+    fn on_frame(&mut self, pc_us: i64, rtp_ts: u32) {
+        // Without a clock offset the capture time cannot be placed on the
+        // PC clock; skip rather than anchor the RTP clock wrongly.
+        let Some(offset) = self.clock.offset_us() else {
+            return;
+        };
+        if !self.rtp_anchored {
+            self.rtp.anchor(pc_us + offset);
+            self.rtp_anchored = true;
+        }
+        let capture_phone = self.rtp.capture_us(rtp_ts);
+        self.latency.record(pc_us, pc_us - (capture_phone - offset));
+    }
+
+    fn on_video(&mut self, r: VideoReport) {
+        let (p, l) = (r.stats.depacketizer.packets, r.stats.depacketizer.lost);
+        let (pp, pl) = self.video.map_or((0, 0), |v| {
+            (v.stats.depacketizer.packets, v.stats.depacketizer.lost)
+        });
+        let (dp, dl) = (p.saturating_sub(pp), l.saturating_sub(pl));
+        self.loss_pct = if dp + dl > 0 {
+            dl as f64 * 100.0 / (dp + dl) as f64
+        } else {
+            0.0
+        };
+        self.video = Some(r);
+    }
+
+    fn set_allowed(&mut self, ip: Option<IpAddr>, acts: &mut Vec<Action>) {
+        if self.allowed != ip {
+            self.allowed = ip;
+            acts.push(Action::AllowSource(ip));
+        }
+    }
+
+    /// Where to connect: the config override, else the paired phone's latest
+    /// mDNS endpoint. Unpaired: nowhere.
+    fn target(&self) -> Option<SocketAddr> {
+        let p = self.pairing.as_ref()?;
+        self.cfg
+            .phone_override
+            .or_else(|| self.phones.get(&p.phone_id).map(|e| e.addr))
+    }
+
+    fn step(&mut self, now: Instant, acts: &mut Vec<Action>) {
+        if self.conn == Conn::Idle && self.next_attempt.is_none_or(|t| now >= t) {
+            if let Some(addr) = self.target() {
+                self.conn = Conn::Connecting(addr);
+                acts.push(Action::Connect(addr));
+            }
+        }
+        if self.allowed_until.is_some_and(|t| now >= t) {
+            self.allowed_until = None;
+            self.set_allowed(None, acts);
+        }
+        if let Some(cmd) = self.od.poll(now) {
+            acts.push(Action::Send(match cmd {
+                Command::Start => self.start_msg(),
+                Command::Stop => Msg::Stop,
+            }));
+        }
+    }
+
+    fn start_msg(&self) -> Msg {
+        Msg::Start {
+            width: self.cfg.width,
+            height: self.cfg.height,
+            fps: self.cfg.fps,
+            bitrate: self.cfg.bitrate,
+            udp_port: self.cfg.udp_port,
+        }
+    }
+
+    /// `"unpaired"`, `"searching"`, `"connecting"`, `"connected"` or `"rejected"`.
+    pub fn connection(&self) -> &'static str {
+        match self.conn {
+            _ if self.pairing.is_none() => "unpaired",
+            Conn::Connected(_) => "connected",
+            _ if self.rejected => "rejected",
+            Conn::Connecting(_) => "connecting",
+            Conn::Idle => "searching",
+        }
+    }
+
+    fn now_us(&self) -> i64 {
+        let since = self.now.saturating_duration_since(self.base.0);
+        self.base.1 + i64::try_from(since.as_micros()).unwrap_or(i64::MAX / 2)
+    }
+
+    fn latency_ms(&self) -> Option<(f64, f64, f64)> {
+        let ms = |us: i64| us as f64 / 1000.0;
+        self.latency
+            .summary(self.now_us())
+            .map(|(a, b, c)| (ms(a), ms(b), ms(c)))
+    }
+
+    pub fn status(&self) -> StatusReply {
+        let phone_ip = match self.conn {
+            Conn::Connecting(a) | Conn::Connected(a) => Some(a.ip()),
+            Conn::Idle => self.target().map(|a| a.ip()),
+        };
+        let ps = self.phone_stats;
+        StatusReply::Status(StatusSnapshot {
+            phone: self.pairing.as_ref().map(|p| p.phone_name.clone()),
+            phone_ip: phone_ip.map(|ip| ip.to_string()),
+            paired: self.pairing.is_some(),
+            connection: self.connection().into(),
+            rtt_ms: self.clock.rtt_us().map(|us| us as f64 / 1000.0),
+            consumer_active: self.od.consumer_active(),
+            streaming: self.streaming,
+            resolution: format!("{}x{}@{}", self.cfg.width, self.cfg.height, self.cfg.fps),
+            latency_ms: self.latency_ms(),
+            loss_pct: self.loss_pct,
+            frames_dropped: self
+                .video
+                .map_or(0, |v| v.stats.depacketizer.frames_dropped),
+            phone_fps: ps.map(|s| s.fps),
+            phone_kbps: ps.map(|s| s.kbps),
+            phone_dropped_aus: ps.map(|s| s.dropped_aus),
+            battery_c: ps.map(|s| s.battery_c),
+        })
+    }
+
+    /// Appended to the video thread's stats line.
+    pub fn log_suffix(&self) -> String {
+        let lat = match self.latency_ms() {
+            Some((a, b, c)) => format!("{a:.0}/{b:.0}/{c:.0}"),
+            None => "-".into(),
+        };
+        format!("conn={} latency_ms(p50/p95/max)={lat}", self.connection())
+    }
+}
+
+// ---------------------------------------------------------------- I/O shell
+
+enum ShellInput {
+    Core(DaemonInput),
+    /// `connect_session` succeeded for attempt `gen`.
+    SessionUp(u64, SessionHandle),
+    Session(u64, SessionEvent),
+    ConnectFailed(u64, String),
+    Shutdown,
+}
+
+/// Feeds inputs to a running daemon.
+#[derive(Clone)]
+pub struct DaemonSender(SyncSender<ShellInput>);
+
+impl DaemonSender {
+    /// Queue an input (blocks while the queue is full). False once the
+    /// daemon has stopped.
+    pub fn send(&self, input: DaemonInput) -> bool {
+        self.0.send(ShellInput::Core(input)).is_ok()
+    }
+}
+
+pub struct DaemonHandle {
+    tx: SyncSender<ShellInput>,
+    stop: Arc<AtomicBool>,
+    video: Option<JoinHandle<anyhow::Result<()>>>,
+    control: Option<JoinHandle<()>>,
+    mdns: Option<mdns_sd::ServiceDaemon>,
+}
+
+impl DaemonHandle {
+    pub fn sender(&self) -> DaemonSender {
+        DaemonSender(self.tx.clone())
+    }
+
+    pub fn send(&self, input: DaemonInput) -> bool {
+        self.sender().send(input)
+    }
+
+    /// The current status; a default snapshot (empty `connection`) if the
+    /// daemon does not answer.
+    pub fn status(&self) -> StatusSnapshot {
+        let (tx, rx) = mpsc::channel();
+        if !self.send(DaemonInput::Status(StatusRequest::Status, tx)) {
+            return StatusSnapshot::default();
+        }
+        match rx.recv_timeout(STATUS_TIMEOUT) {
+            Ok(StatusReply::Status(s)) => s,
+            _ => StatusSnapshot::default(),
+        }
+    }
+
+    /// Block until the video thread ends (only on error: the device or the
+    /// socket failed).
+    pub fn wait(mut self) -> anyhow::Result<()> {
+        let r = match self.video.take() {
+            Some(v) => v
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("video thread panicked"))),
+            None => Ok(()),
+        };
+        self.stop_all();
+        r
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop_all();
+    }
+
+    fn stop_all(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(ShellInput::Shutdown);
+        if let Some(v) = self.video.take() {
+            let _ = v.join();
+        }
+        if let Some(c) = self.control.take() {
+            let _ = c.join();
+        }
+        if let Some(m) = self.mdns.take() {
+            let _ = m.shutdown();
+        }
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+/// Errors the receive loop just retries: the read timeout, and a signal
+/// (e.g. SIGSTOP/SIGCONT from Ctrl-Z/fg, or suspend/resume) interrupting it.
+fn is_benign_recv_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
+fn rcvbuf(sock: &UdpSocket) -> io::Result<libc::c_int> {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the fd is valid for the lifetime of `sock`; `v` and `len` are
+    // live and `len` holds the size of `v`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &mut v as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(v)
+    }
+}
+
+fn set_rcvbuf(sock: &UdpSocket, bytes: libc::c_int) -> io::Result<()> {
+    // SAFETY: the fd is valid for the lifetime of `sock`; the option value is a
+    // live c_int and the length passed matches its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &bytes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn bind_udp(bind: IpAddr, port: u16) -> anyhow::Result<UdpSocket> {
+    let sock =
+        UdpSocket::bind((bind, port)).with_context(|| format!("cannot bind UDP {bind}:{port}"))?;
+    sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+    if let Err(e) = set_rcvbuf(&sock, RCVBUF_BYTES) {
+        warn!("could not set SO_RCVBUF to {RCVBUF_BYTES}: {e}");
+    }
+    match rcvbuf(&sock) {
+        // Linux reports double the requested value (bookkeeping overhead) and
+        // caps the request at net.core.rmem_max.
+        Ok(v) => info!("UDP receive buffer: {v} bytes (requested {RCVBUF_BYTES})"),
+        Err(e) => warn!("could not read SO_RCVBUF: {e}"),
+    }
+    Ok(sock)
+}
+
+fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    a.to_canonical() == b.to_canonical()
+}
+
+/// Plan 1's receive loop plus the source filter. Returns on `stop` or error.
+fn video_loop<S: FrameSink>(
+    sock: UdpSocket,
+    mut pipeline: Pipeline<S>,
+    stop: &AtomicBool,
+    tx: &SyncSender<ShellInput>,
+    allow_rx: &Receiver<Option<IpAddr>>,
+) -> anyhow::Result<()> {
+    let mut allowed: Option<IpAddr> = None;
+    let mut foreign = 0u64;
+    let mut buf = vec![0u8; 65536];
+    let mut last_stats = Instant::now();
+    let mut work = Duration::ZERO; // decode+write time of frames in this window
+    let mut work_frames = 0u64;
+    // `try_send` only: control must never stall video.
+    let offer = |input: DaemonInput| {
+        let _ = tx.try_send(ShellInput::Core(input));
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(a) = allow_rx.try_recv() {
+            allowed = a;
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if allowed.is_some_and(|a| same_ip(a, src.ip())) {
+                    let before = pipeline.stats().frames_written;
+                    let start = Instant::now();
+                    pipeline
+                        .on_datagram(&buf[..n], start)
+                        .context("frame sink failed (is the v4l2loopback device gone?)")?;
+                    if pipeline.stats().frames_written > before {
+                        let pc_us = mono_us();
+                        work += start.elapsed();
+                        work_frames += 1;
+                        if let Some(rtp_ts) = pipeline.last_written_rtp_ts() {
+                            offer(DaemonInput::Frame { pc_us, rtp_ts });
+                        }
+                    }
+                } else {
+                    foreign += 1;
+                }
+            }
+            Err(e) if is_benign_recv_error(e.kind()) => {}
+            Err(e) => return Err(e).context("UDP receive failed"),
+        }
+        let now = Instant::now();
+        pipeline
+            .on_tick(now)
+            .context("frame sink failed (is the v4l2loopback device gone?)")?;
+
+        if now.duration_since(last_stats) >= STATS_EVERY {
+            let mean = if work_frames > 0 {
+                work.as_secs_f64() * 1000.0 / work_frames as f64
+            } else {
+                0.0
+            };
+            offer(DaemonInput::Video(VideoReport {
+                stats: pipeline.stats(),
+                mean_decode_write_ms: mean,
+                foreign,
+            }));
+            work = Duration::ZERO;
+            work_frames = 0;
+            last_stats = now;
+        }
+    }
+    Ok(())
+}
+
+fn log_stats(r: &VideoReport, suffix: &str) {
+    let s = &r.stats;
+    info!(
+        "packets={} lost={} frames_emitted={} frames_dropped={} frames_written={} \
+         placeholders={} decode_errors={} garbage={} foreign={} mean_decode_write_ms={:.2} {}",
+        s.depacketizer.packets,
+        s.depacketizer.lost,
+        s.depacketizer.frames_emitted,
+        s.depacketizer.frames_dropped,
+        s.frames_written,
+        s.placeholders_written,
+        s.decode_errors,
+        s.garbage,
+        r.foreign,
+        r.mean_decode_write_ms,
+        suffix
+    );
+}
+
+/// Opens a session on its own thread. The handle reaches the control thread
+/// before any of the session's events, so a `Send` triggered by
+/// `Authenticated` always finds it.
+fn spawn_connect(gen: u64, addr: SocketAddr, pairing: Option<Pairing>, tx: SyncSender<ShellInput>) {
+    let r = thread::Builder::new()
+        .name("control-connect".into())
+        .spawn(move || {
+            let creds = pairing
+                .context("not paired")
+                .and_then(|p| Ok((p.secret()?, p.pc_id)));
+            let (secret, pc_id) = match creds {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(ShellInput::ConnectFailed(gen, format!("{e:#}")));
+                    return;
+                }
+            };
+            let (etx, erx) = mpsc::channel();
+            match connect_session(addr, &pc_id, &secret, etx) {
+                Ok(h) => {
+                    if tx.send(ShellInput::SessionUp(gen, h)).is_err() {
+                        return;
+                    }
+                    for ev in erx {
+                        if tx.send(ShellInput::Session(gen, ev)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    for ev in erx.try_iter() {
+                        let _ = tx.send(ShellInput::Session(gen, ev));
+                    }
+                    // A rejection was reported as AuthRejected above.
+                    if e.kind() != io::ErrorKind::PermissionDenied {
+                        let _ = tx.send(ShellInput::ConnectFailed(gen, e.to_string()));
+                    }
+                }
+            }
+        });
+    if let Err(e) = r {
+        warn!("cannot spawn the connect thread: {e}");
+    }
+}
+
+fn control_loop(
+    mut core: DaemonCore,
+    rx: Receiver<ShellInput>,
+    tx: SyncSender<ShellInput>,
+    allow_tx: mpsc::Sender<Option<IpAddr>>,
+) {
+    let mut session: Option<SessionHandle> = None;
+    // Attempt counter: events from an older attempt are stale.
+    let mut gen = 0u64;
+    let mut last_conn = "";
+    loop {
+        let input = rx.recv_timeout(TICK);
+        let now = Instant::now();
+        let acts = match input {
+            Ok(ShellInput::Core(DaemonInput::Video(r))) => {
+                let a = core.handle(DaemonInput::Video(r), now);
+                log_stats(&r, &core.log_suffix());
+                a
+            }
+            Ok(ShellInput::Core(i)) => core.handle(i, now),
+            Ok(ShellInput::SessionUp(g, h)) => {
+                if g == gen {
+                    session = Some(h);
+                }
+                Vec::new()
+            }
+            Ok(ShellInput::Session(g, ev)) if g == gen => {
+                match &ev {
+                    SessionEvent::Closed(why) => {
+                        info!("control session closed: {why}");
+                        session = None;
+                    }
+                    SessionEvent::AuthRejected => {
+                        warn!("the phone rejected our credentials (re-pair with `phonecam pair`)")
+                    }
+                    SessionEvent::Started { ssrc, clock } => {
+                        info!("phone streaming (ssrc={ssrc:#010x}, clock={clock})")
+                    }
+                    SessionEvent::Stopped { reason } => info!("phone stopped streaming: {reason}"),
+                    SessionEvent::PhoneError(m) => warn!("phone error: {m}"),
+                    _ => {}
+                }
+                core.handle(DaemonInput::Session(ev), now)
+            }
+            Ok(ShellInput::ConnectFailed(g, e)) if g == gen => {
+                info!("cannot reach the phone: {e}");
+                core.handle(DaemonInput::ConnectFailed(e), now)
+            }
+            Ok(ShellInput::Session(..) | ShellInput::ConnectFailed(..)) => Vec::new(),
+            Ok(ShellInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => core.tick(now),
+        };
+        for a in acts {
+            match a {
+                Action::Connect(addr) => {
+                    gen += 1;
+                    session = None;
+                    debug!("connecting to {addr}");
+                    spawn_connect(gen, addr, core.pairing().cloned(), tx.clone());
+                }
+                Action::Send(m) => match &session {
+                    Some(s) => {
+                        info!("-> phone: {m:?}");
+                        if let Err(e) = s.send(m) {
+                            // The reader notices the dead socket and reports Closed.
+                            warn!("control send failed: {e}");
+                        }
+                    }
+                    None => warn!("no session; dropping {m:?}"),
+                },
+                Action::CloseSession => {
+                    gen += 1;
+                    session = None;
+                }
+                Action::AllowSource(ip) => {
+                    match ip {
+                        Some(ip) => info!("accepting RTP from {ip}"),
+                        None => info!("accepting no RTP (no authenticated phone)"),
+                    }
+                    let _ = allow_tx.send(ip);
+                }
+                Action::ResetRtpClock => debug!("new stream: RTP clock reset"),
+            }
+        }
+        let c = core.connection();
+        if c != last_conn {
+            info!("phone connection: {c}");
+            last_conn = c;
+        }
+    }
+}
+
+/// Start the daemon's threads with `sink` as the output. Usage events are
+/// not watched here; feed them with [`DaemonHandle::send`] (see [`run`]).
+pub fn spawn<S: FrameSink + Send + 'static>(
+    cfg: DaemonConfig,
+    pairing: Option<Pairing>,
+    sink: S,
+) -> anyhow::Result<DaemonHandle> {
+    let sock = bind_udp(cfg.bind, cfg.udp_port)?;
+    let pipeline_cfg = PipelineConfig {
+        width: cfg.width as usize,
+        height: cfg.height as usize,
+        idle_after: Duration::from_millis(500),
+        stale_after: Duration::from_secs(3),
+        placeholder_every: Duration::from_millis(200),
+    };
+    info!(
+        "listening on {}:{}, {}x{}@{}",
+        cfg.bind, cfg.udp_port, cfg.width, cfg.height, cfg.fps
+    );
+    let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE);
+    let (allow_tx, allow_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mdns = if cfg.phone_override.is_some() {
+        info!("phone address from config: {:?}", cfg.phone_override);
+        None
+    } else {
+        let (ep_tx, ep_rx) = mpsc::channel::<PhoneEndpoint>();
+        match browse(ep_tx) {
+            Ok(d) => {
+                let tx = tx.clone();
+                thread::Builder::new()
+                    .name("mdns-forward".into())
+                    .spawn(move || {
+                        for ep in ep_rx {
+                            debug!("mdns: {} ({}) at {}", ep.name, ep.phone_id, ep.addr);
+                            if tx
+                                .send(ShellInput::Core(DaemonInput::Endpoint(ep)))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    })?;
+                Some(d)
+            }
+            Err(e) => {
+                warn!("mDNS discovery unavailable ({e:#}); set `phone = \"<ip>\"` in the config");
+                None
+            }
+        }
+    };
+
+    let video = {
+        let (stop, tx) = (stop.clone(), tx.clone());
+        thread::Builder::new().name("video".into()).spawn(move || {
+            let pipeline = Pipeline::new(pipeline_cfg, sink)?;
+            video_loop(sock, pipeline, &stop, &tx, &allow_rx)
+        })?
+    };
+    let core = DaemonCore::new(cfg, pairing);
+    let control = {
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name("control".into())
+            .spawn(move || control_loop(core, rx, tx, allow_tx))?
+    };
+    Ok(DaemonHandle {
+        tx,
+        stop,
+        video: Some(video),
+        control: Some(control),
+        mdns,
+    })
+}
+
+/// The `phonecam daemon` entry point: write to the v4l2loopback `device`,
+/// watch its consumers, and run until the device or socket fails.
+pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
+    let pairing = load_pairing(&cfg.pairing_path)?;
+    match &pairing {
+        Some(p) => info!("paired with {} ({})", p.phone_name, p.phone_id),
+        None => info!("not paired; run `phonecam pair` (writing placeholders meanwhile)"),
+    }
+    let sink = LoopbackSink::open(device, cfg.width, cfg.height)?;
+    // A second fd: event subscriptions are per open file.
+    let usage_dev = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(device)
+        .with_context(|| format!("cannot open {} to watch consumers", device.display()))?;
+    let log_usage = cfg.log_usage;
+    info!("writing to {}", device.display());
+    let handle = spawn(cfg, pairing, sink)?;
+    let input = handle.sender();
+    thread::Builder::new().name("usage".into()).spawn(move || {
+        let r = watch_client_usage(&usage_dev, |n| {
+            if log_usage {
+                info!("client usage: count={n}");
+            } else {
+                debug!("client usage: count={n}");
+            }
+            input.send(DaemonInput::Usage(n));
+        });
+        if let Err(e) = r {
+            warn!("consumer watch stopped, on-demand start/stop disabled: {e:#}");
+        }
+    })?;
+    handle.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_recv_is_benign() {
+        for k in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_benign_recv_error(k), "{k:?}");
+        }
+        assert!(!is_benign_recv_error(io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn backoff_steps_and_cap() {
+        let secs: Vec<u64> = (1..=6).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 5, 10, 10, 10]);
+        assert_eq!(backoff(0).as_secs(), 1);
+    }
+
+    #[test]
+    fn source_match_ignores_v4_mapping() {
+        let v4: IpAddr = "192.168.1.83".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.168.1.83".parse().unwrap();
+        assert!(same_ip(v4, mapped));
+        assert!(!same_ip(v4, "192.168.1.84".parse().unwrap()));
+    }
+}
