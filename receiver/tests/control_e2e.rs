@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use fake_phone::{FakePhone, FakePhoneConfig, Tamper};
+use fake_phone::{CodeEntry, FakePhone, FakePhoneConfig, Tamper};
 use phonecam::control::client::{connect_session, SessionEvent, SessionHandle};
 use phonecam::control::crypto::{commit, confirm_mac, derive_pair_keys, pair_code, verify, Key32};
 use phonecam::control::proto::{read_msg, write_msg, Msg};
@@ -339,19 +339,23 @@ fn fake_phone_pairs_and_then_authenticates() {
     let (_, pk) = pc_keys();
     let (mut pc, keys) = pair_until_code(&phone, pk);
     let (secret, ck) = keys.unwrap();
-    // The phone shows its code once it has checked the reveal.
-    let end = Instant::now() + Duration::from_secs(2);
-    while phone.displayed_code().is_none() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(phone.displayed_code(), Some(pair_code(&ck)));
-    pc.send(Msg::PairConfirm {
-        mac: hex::encode(confirm_mac(&ck, "pc-confirm")),
-    });
-    let Msg::PairOk { mac } = pc.recv().unwrap() else {
-        panic!("expected pair_ok")
+    // The phone asks for the code once it has checked the reveal.
+    assert!(phone.wait_asking_code(Duration::from_secs(2)));
+    assert_eq!(phone.asking_code().as_deref(), Some("host"));
+    // The user types the code the PC shows; the phone confirms first.
+    assert_eq!(phone.enter_code(&pair_code(&ck)), CodeEntry::Confirmed);
+    let Msg::PairConfirm { mac } = pc.recv().unwrap() else {
+        panic!("expected pair_confirm")
     };
     assert!(verify(&confirm_mac(&ck, "phone-confirm"), &mac));
+    assert_eq!(phone.paired_secret(), None, "not saved before pair_ok");
+    pc.send(Msg::PairOk {
+        mac: hex::encode(confirm_mac(&ck, "pc-confirm")),
+    });
+    let end = Instant::now() + Duration::from_secs(2);
+    while phone.paired_secret().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(phone.paired_secret(), Some(secret));
     assert!(!phone.in_pairing_mode());
 
@@ -368,21 +372,41 @@ fn fake_phone_aborts_on_tampered_reveal() {
     let phone = FakePhone::spawn(None, true);
     let (mut pc, _) = pair_until_code(&phone, [0x22u8; 32]);
     assert_eq!(pc.recv().unwrap(), Msg::PairAbort);
-    assert!(phone.displayed_code().is_none());
+    assert!(phone.asking_code().is_none());
 }
 
 #[test]
-fn fake_phone_aborts_on_wrong_confirm_and_refuses_outside_pairing_mode() {
+fn fake_phone_rejects_a_pc_confirm_sent_by_the_pc() {
+    // The old direction: the PC may not confirm; the phone must.
+    let phone = FakePhone::spawn(None, true);
+    let (_, pk) = pc_keys();
+    let (mut pc, keys) = pair_until_code(&phone, pk);
+    let (_, ck) = keys.unwrap();
+    assert!(phone.wait_asking_code(Duration::from_secs(2)));
+    pc.send(Msg::PairConfirm {
+        mac: hex::encode(confirm_mac(&ck, "pc-confirm")),
+    });
+    assert!(pc.recv().is_err(), "connection closed");
+    assert_eq!(phone.paired_secret(), None);
+}
+
+#[test]
+fn fake_phone_aborts_on_bad_pair_ok_and_refuses_outside_pairing_mode() {
     let phone = FakePhone::spawn(None, true);
     let (_, pk) = pc_keys();
     for _ in 0..3 {
-        let (mut pc, _) = pair_until_code(&phone, pk);
-        pc.send(Msg::PairConfirm {
+        let (mut pc, keys) = pair_until_code(&phone, pk);
+        let (_, ck) = keys.unwrap();
+        assert!(phone.wait_asking_code(Duration::from_secs(2)));
+        assert_eq!(phone.enter_code(&pair_code(&ck)), CodeEntry::Confirmed);
+        assert!(matches!(pc.recv().unwrap(), Msg::PairConfirm { .. }));
+        pc.send(Msg::PairOk {
             mac: hex::encode([0u8; 32]),
         });
         assert_eq!(pc.recv().unwrap(), Msg::PairAbort);
+        assert_eq!(phone.paired_secret(), None);
     }
-    // Three failed confirms end pairing mode.
+    // Three failed confirmations end pairing mode.
     assert!(!phone.in_pairing_mode());
     let mut pc = RawPc::connect(&phone);
     pc.send(Msg::PairStart {
@@ -497,12 +521,11 @@ fn pairing_connection_outlives_unauth_limit() {
     let (_, pk) = pc_keys();
     let (mut pc, keys) = pair_until_code(&phone, pk);
     let (_, ck) = keys.unwrap();
-    // A human reads the code and types it: longer than the 5 s unauth limit.
+    // A human reads the code on the PC and types it into the phone: longer
+    // than the 5 s unauth limit.
     std::thread::sleep(Duration::from_secs(6));
-    pc.send(Msg::PairConfirm {
-        mac: hex::encode(confirm_mac(&ck, "pc-confirm")),
-    });
-    assert!(matches!(pc.recv().unwrap(), Msg::PairOk { .. }));
+    assert_eq!(phone.enter_code(&pair_code(&ck)), CodeEntry::Confirmed);
+    assert!(matches!(pc.recv().unwrap(), Msg::PairConfirm { .. }));
 }
 
 #[test]

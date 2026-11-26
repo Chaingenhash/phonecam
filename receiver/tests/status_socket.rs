@@ -2,14 +2,14 @@
 //! daemon.
 mod fake_phone;
 
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use fake_phone::FakePhone;
+use fake_phone::{CodeEntry, FakePhone};
 use phonecam::cli;
 use phonecam::control::pairing::load_pairing;
 use phonecam::daemon::{self, DaemonConfig};
@@ -103,25 +103,90 @@ fn stale_socket_is_replaced_but_a_live_one_is_not() {
 }
 
 #[test]
-fn closed_signal_fires_when_the_client_leaves() {
+fn interim_reply_then_peer_closed_when_the_client_leaves() {
     let path = tmpdir("closed").join("phonecam.sock");
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let _srv = status::serve(&path, move |_, conn| {
-        tx.lock().unwrap().send(conn.closed_signal()).unwrap();
-        StatusReply::AwaitingCode
+        conn.send(&StatusReply::ShowCode {
+            code: "012345".into(),
+        })
+        .unwrap();
+        let open_at_first = !conn.peer_closed();
+        let end = Instant::now() + Duration::from_secs(3);
+        while !conn.peer_closed() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tx.lock()
+            .unwrap()
+            .send((open_at_first, conn.peer_closed()))
+            .unwrap();
+        StatusReply::Error { msg: "gone".into() }
     })
     .unwrap();
     let mut c = StatusClient::connect(&path).unwrap();
-    c.request(&StatusRequest::Pair { phone_id: None }).unwrap();
-    let closed = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
+        StatusReply::ShowCode {
+            code: "012345".into()
+        }
+    );
+    std::thread::sleep(Duration::from_millis(100));
     drop(c);
-    let end = Instant::now() + Duration::from_secs(2);
-    while closed.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
-        assert!(Instant::now() < end, "closed signal never fired");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let (open_at_first, closed) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        open_at_first,
+        "client still connected after the interim reply"
+    );
+    assert!(closed, "peer_closed never reported the client leaving");
+}
+
+#[test]
+fn cli_pair_prints_the_code_and_waits_for_the_phone() {
+    let path = tmpdir("clipair").join("phonecam.sock");
+    let _srv = status::serve(&path, |req, conn| match req {
+        StatusRequest::Pair { phone_id: None } => {
+            conn.send(&StatusReply::ShowCode {
+                code: "042\x1b137".into(),
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            StatusReply::Paired {
+                phone_name: "Pixel\x1b".into(),
+            }
+        }
+        _ => StatusReply::Error { msg: "x".into() },
+    })
+    .unwrap();
+    let mut c = StatusClient::connect(&path).unwrap();
+    let mut out = Vec::new();
+    cli::pair(&mut c, None, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("Enter this code on the phone: 042137"),
+        "{out}"
+    );
+    assert!(out.contains("Paired with Pixel."), "{out}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+}
+
+#[test]
+fn cli_pair_reports_the_final_error() {
+    let path = tmpdir("clipairerr").join("phonecam.sock");
+    let _srv = status::serve(&path, |_, conn| {
+        conn.send(&StatusReply::ShowCode {
+            code: "000001".into(),
+        })
+        .unwrap();
+        StatusReply::Error {
+            msg: "phone aborted pairing".into(),
+        }
+    })
+    .unwrap();
+    let mut c = StatusClient::connect(&path).unwrap();
+    let mut out = Vec::new();
+    let err = cli::pair(&mut c, None, &mut out).unwrap_err();
+    assert!(format!("{err:#}").contains("phone aborted"), "{err:#}");
 }
 
 fn my_uid() -> u32 {
@@ -273,7 +338,7 @@ fn cli_pair_lists_phones_and_asks_for_one() {
     .unwrap();
     let mut c = StatusClient::connect(&path).unwrap();
     let mut out = Vec::new();
-    let err = cli::pair(&mut c, None, &mut Cursor::new(""), &mut out).unwrap_err();
+    let err = cli::pair(&mut c, None, &mut out).unwrap_err();
     let out = String::from_utf8(out).unwrap();
     assert!(format!("{err:#}").contains("--phone"), "{err:#}");
     assert!(
@@ -328,11 +393,16 @@ fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-fn wait_code(phone: &FakePhone) -> String {
-    assert!(wait_until(Duration::from_secs(3), || phone
-        .displayed_code()
-        .is_some()));
-    phone.displayed_code().unwrap()
+/// `pair` over the socket; returns the code the daemon shows.
+fn start_pair(c: &mut StatusClient) -> String {
+    match c.request(&StatusRequest::Pair { phone_id: None }).unwrap() {
+        StatusReply::ShowCode { code } => code,
+        other => panic!("expected show_code, got {other:?}"),
+    }
+}
+
+fn other_code(code: &str) -> String {
+    format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000)
 }
 
 fn status_of(c: &mut StatusClient) -> StatusSnapshot {
@@ -353,10 +423,8 @@ fn pair_flow_over_socket() {
 
     let mut c = StatusClient::connect(&sock).unwrap();
     assert_eq!(status_of(&mut c).connection, "unpaired");
-    assert_eq!(
-        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
-        StatusReply::AwaitingCode
-    );
+    let code = start_pair(&mut c);
+    assert_eq!(code.len(), 6);
     // Only one pairing at a time.
     let mut other = StatusClient::connect(&sock).unwrap();
     assert!(matches!(
@@ -365,16 +433,19 @@ fn pair_flow_over_socket() {
             .unwrap(),
         StatusReply::Error { .. }
     ));
-    let code = wait_code(&phone);
+    // The user types the code shown on the PC into the phone.
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
+    assert_eq!(phone.enter_code(&code), CodeEntry::Confirmed);
     assert_eq!(
-        c.request(&StatusRequest::PairCode { code }).unwrap(),
+        c.read_reply(Duration::from_secs(10)).unwrap(),
         StatusReply::Paired {
             phone_name: "FakePhone".into()
         }
     );
     let saved = load_pairing(&pairing_path).unwrap().expect("pairing.json");
     assert_eq!(saved.phone_name, "FakePhone");
-    assert_eq!(Some(saved.secret().unwrap()), phone.paired_secret());
+    assert!(wait_until(Duration::from_secs(2), || phone.paired_secret()
+        == Some(saved.secret().unwrap())));
     let mode = std::fs::metadata(&pairing_path)
         .unwrap()
         .permissions()
@@ -397,7 +468,7 @@ fn pair_flow_over_socket() {
 }
 
 #[test]
-fn pair_wrong_code_over_socket() {
+fn three_wrong_codes_on_the_phone_over_socket() {
     let phone = FakePhone::spawn(None, true);
     let dir = tmpdir("paircode");
     let pairing_path = dir.join("pairing.json");
@@ -406,34 +477,24 @@ fn pair_wrong_code_over_socket() {
     let _srv = daemon::serve_status(&sock, d.sender()).unwrap();
     let mut c = StatusClient::connect(&sock).unwrap();
 
-    // A code with no pairing in progress.
-    assert!(matches!(
-        c.request(&StatusRequest::PairCode {
-            code: "000000".into()
-        })
-        .unwrap(),
-        StatusReply::Error { .. }
-    ));
-    assert_eq!(
-        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
-        StatusReply::AwaitingCode
-    );
-    let code = wait_code(&phone);
-    let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
-    assert_eq!(
-        c.request(&StatusRequest::PairCode { code: wrong }).unwrap(),
-        StatusReply::Error {
-            msg: "code mismatch — pairing aborted".into()
-        }
-    );
+    let code = start_pair(&mut c);
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
+    let wrong = other_code(&code);
+    assert_eq!(phone.enter_code(&wrong), CodeEntry::Wrong);
+    assert_eq!(phone.enter_code(&wrong), CodeEntry::Wrong);
+    assert_eq!(phone.enter_code(&wrong), CodeEntry::Aborted);
+    match c.read_reply(Duration::from_secs(10)).unwrap() {
+        StatusReply::Error { msg } => assert!(msg.contains("aborted"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
     assert!(!pairing_path.exists());
+    assert_eq!(phone.paired_secret(), None);
     assert_eq!(status_of(&mut c).connection, "unpaired");
-    // The pairing slot is free again.
-    let r = c.request(&StatusRequest::Pair { phone_id: None }).unwrap();
-    assert!(
-        matches!(r, StatusReply::AwaitingCode | StatusReply::Error { .. }),
-        "{r:?}"
-    );
+    // The pairing slot is free again (the phone itself now refuses).
+    match c.request(&StatusRequest::Pair { phone_id: None }).unwrap() {
+        StatusReply::Error { msg } => assert!(msg.contains("not in pairing mode"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
     d.shutdown();
 }
 
@@ -446,11 +507,8 @@ fn forget_cancels_a_pairing_in_progress() {
     let d = daemon::spawn(daemon_cfg(&phone, pairing_path.clone()), None, NullSink).unwrap();
     let _srv = daemon::serve_status(&sock, d.sender()).unwrap();
     let mut c = StatusClient::connect(&sock).unwrap();
-    assert_eq!(
-        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
-        StatusReply::AwaitingCode
-    );
-    let code = wait_code(&phone);
+    start_pair(&mut c);
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
     let mut other = StatusClient::connect(&sock).unwrap();
     assert_eq!(
         other.request(&StatusRequest::Forget).unwrap(),
@@ -460,10 +518,11 @@ fn forget_cancels_a_pairing_in_progress() {
         *m == phonecam::control::proto::Msg::PairAbort
     }));
     assert!(matches!(
-        c.request(&StatusRequest::PairCode { code }).unwrap(),
+        c.read_reply(Duration::from_secs(5)).unwrap(),
         StatusReply::Error { .. }
     ));
     assert!(!pairing_path.exists());
+    assert_eq!(phone.paired_secret(), None);
     assert_eq!(status_of(&mut c).connection, "unpaired");
     d.shutdown();
 }
@@ -476,21 +535,19 @@ fn client_leaving_mid_pairing_aborts_it() {
     let d = daemon::spawn(daemon_cfg(&phone, dir.join("pairing.json")), None, NullSink).unwrap();
     let _srv = daemon::serve_status(&sock, d.sender()).unwrap();
     let mut c = StatusClient::connect(&sock).unwrap();
-    assert_eq!(
-        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
-        StatusReply::AwaitingCode
-    );
-    wait_code(&phone);
-    drop(c); // Ctrl-C at the code prompt.
+    start_pair(&mut c);
+    assert!(phone.wait_asking_code(Duration::from_secs(3)));
+    drop(c); // Ctrl-C while the code is shown.
     assert!(phone.wait_received(Duration::from_secs(3), |m| {
         *m == phonecam::control::proto::Msg::PairAbort
     }));
+    assert_eq!(phone.asking_code(), None);
     // And a new pairing can start.
     let mut c = StatusClient::connect(&sock).unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
-        !matches!(
+        matches!(
             c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
-            StatusReply::Error { ref msg } if msg.contains("already in progress")
+            StatusReply::ShowCode { .. }
         )
     }));
     d.shutdown();

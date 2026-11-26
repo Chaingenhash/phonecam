@@ -1,11 +1,13 @@
 //! The client commands' text: `phonecam status` formatting and the
 //! `phonecam pair` dialogue (both talk to the daemon over the status socket).
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 use anyhow::{bail, Context};
 
-use crate::status::{StatusClient, StatusReply, StatusRequest, StatusSnapshot};
+use crate::status::{
+    StatusClient, StatusReply, StatusRequest, StatusSnapshot, PAIR_RESULT_TIMEOUT,
+};
 
 /// Longest phone name printed.
 const MAX_NAME_CHARS: usize = 64;
@@ -76,19 +78,22 @@ pub fn format_status(s: &StatusSnapshot) -> String {
     )
 }
 
-/// The `phonecam pair` dialogue: ask the daemon to pair, read the code the
-/// phone shows from `input`, send it. Several phones on the network → list
-/// them on `out` and fail asking for `--phone`.
+/// The `phonecam pair` dialogue: ask the daemon to pair, print the code for
+/// the user to type on the phone, then wait for the phone to confirm. Several
+/// phones on the network → list them on `out` and fail asking for `--phone`.
 pub fn pair(
     client: &mut StatusClient,
     phone_id: Option<String>,
-    input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     match client.request(&StatusRequest::Pair { phone_id })? {
-        StatusReply::AwaitingCode => {}
+        StatusReply::ShowCode { code } => {
+            writeln!(out, "Enter this code on the phone: {}", sanitize(&code))?;
+            writeln!(out, "Waiting for the phone… (Ctrl-C cancels)")?;
+            out.flush()?;
+        }
         StatusReply::Phones { phones } => {
-            writeln!(out, "Several phones are in pairing range:")?;
+            writeln!(out, "Several phones found on the network:")?;
             for (id, name, ip) in &phones {
                 writeln!(
                     out,
@@ -103,15 +108,10 @@ pub fn pair(
         StatusReply::Error { msg } => bail!("{msg}"),
         other => bail!("unexpected reply from the daemon: {other:?}"),
     }
-    write!(out, "Enter the 6-digit code shown on the phone: ")?;
-    out.flush()?;
-    let mut code = String::new();
-    if input.read_line(&mut code).context("reading the code")? == 0 {
-        bail!("no code entered; pairing aborted");
-    }
-    match client.request(&StatusRequest::PairCode {
-        code: code.trim().to_string(),
-    })? {
+    match client
+        .read_reply(PAIR_RESULT_TIMEOUT)
+        .context("waiting for the phone to confirm")?
+    {
         StatusReply::Paired { phone_name } => {
             writeln!(out, "Paired with {}.", sanitize(&phone_name))?;
             Ok(())

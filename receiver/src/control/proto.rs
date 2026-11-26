@@ -35,9 +35,13 @@ pub enum Msg {
     PairReveal {
         pc_pub: String,
     },
+    /// Phone → PC, once the user typed the PC's code on the phone:
+    /// `HMAC(confirm_key, "phone-confirm")`.
     PairConfirm {
         mac: String,
     },
+    /// PC → phone, after verifying `pair_confirm` and saving:
+    /// `HMAC(confirm_key, "pc-confirm")`.
     PairOk {
         mac: String,
     },

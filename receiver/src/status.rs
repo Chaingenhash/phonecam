@@ -1,9 +1,10 @@
 //! The status socket (`$XDG_RUNTIME_DIR/phonecam.sock`, mode 0600): the wire
 //! types, the server ([`serve`]) and the client ([`StatusClient`]).
 //!
-//! Line-delimited JSON: each request line gets one reply line. A connection
-//! may carry several requests (`phonecam pair` sends `pair`, then
-//! `pair_code` on the same connection).
+//! Line-delimited JSON: each request line gets one reply line, except `pair`,
+//! which gets `show_code` (the code for the user to type on the phone) and
+//! then, on the same connection, the final `paired` or `error`. A connection
+//! may carry several requests.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -13,7 +14,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -23,8 +24,11 @@ use serde::{Deserialize, Serialize};
 
 /// Printed by every client command when nothing answers on the socket.
 pub const NOT_RUNNING: &str = "phonecam daemon is not running (systemctl --user start phonecam)";
-/// A human may take this long to read the code and type it.
+/// The server waits this long for a client's next request line.
 pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(130);
+/// After `show_code`, how long `phonecam pair` waits for the final reply (a
+/// human types the code on the phone; its pairing window is 2 min).
+pub const PAIR_RESULT_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long the client waits for a reply (pairing: phone round trips + 5 s deadlines).
 const CLIENT_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LINE: u64 = 64 * 1024;
@@ -34,7 +38,6 @@ const MAX_LINE: u64 = 64 * 1024;
 pub enum StatusRequest {
     Status,
     Pair { phone_id: Option<String> },
-    PairCode { code: String },
     Forget,
     Start,
 }
@@ -47,7 +50,12 @@ pub enum StatusReply {
     Phones {
         phones: Vec<(String, String, String)>,
     },
-    AwaitingCode,
+    /// Interim reply to `pair`: show this code; the user types it on the
+    /// phone. Only ever sent to a client whose uid matches the daemon's, over
+    /// the 0600 socket. The final reply (`paired` / `error`) follows.
+    ShowCode {
+        code: String,
+    },
     Paired {
         phone_name: String,
     },
@@ -140,7 +148,7 @@ pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
 }
 
 /// The daemon must run as us: anything else could be a planted socket
-/// waiting for the pairing code.
+/// handing us a code of its own to type into the phone.
 pub fn check_peer_uid(peer: u32, me: u32) -> anyhow::Result<()> {
     if peer != me {
         bail!("refusing to talk to the status socket: it is served by uid {peer}, not by you (uid {me})");
@@ -150,19 +158,39 @@ pub fn check_peer_uid(peer: u32, me: u32) -> anyhow::Result<()> {
 
 /// One client connection, as seen by a request handler.
 pub struct ClientConn {
-    alive: Mutex<Vec<mpsc::Sender<()>>>,
+    stream: UnixStream,
 }
 
 impl ClientConn {
-    /// A receiver that reports `Disconnected` once this client has gone
-    /// (closed the connection, timed out or sent garbage past the limit).
-    pub fn closed_signal(&self) -> mpsc::Receiver<()> {
-        let (tx, rx) = mpsc::channel();
-        self.alive
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(tx);
-        rx
+    /// Send an interim reply (before the handler returns the final one).
+    pub fn send(&self, reply: &StatusReply) -> io::Result<()> {
+        let mut out = serde_json::to_vec(reply).map_err(io::Error::other)?;
+        out.push(b'\n');
+        (&self.stream).write_all(&out)
+    }
+
+    /// True once the client has closed its end (or the socket failed).
+    /// Never blocks and consumes nothing.
+    pub fn peer_closed(&self) -> bool {
+        let mut b = 0u8;
+        // SAFETY: the fd is valid for the lifetime of `self.stream`; `b` is a
+        // live 1-byte buffer.
+        let n = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&mut b as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match n {
+            0 => true,
+            n if n > 0 => false,
+            _ => !matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ),
+        }
     }
 }
 
@@ -295,7 +323,7 @@ where
     conn.set_read_timeout(Some(CLIENT_READ_TIMEOUT))?;
     conn.set_write_timeout(Some(Duration::from_secs(5)))?;
     let client = ClientConn {
-        alive: Mutex::new(Vec::new()),
+        stream: conn.try_clone()?,
     };
     let mut writer = conn.try_clone()?;
     let mut reader = BufReader::new(conn);
@@ -363,6 +391,12 @@ impl StatusClient {
         self.writer
             .write_all(&out)
             .context("sending to the daemon")?;
+        self.read_reply(CLIENT_REPLY_TIMEOUT)
+    }
+
+    /// Read the next reply line (e.g. the final reply after `show_code`).
+    pub fn read_reply(&mut self, timeout: Duration) -> anyhow::Result<StatusReply> {
+        self.writer.set_read_timeout(Some(timeout))?;
         let mut line = String::new();
         let n = self
             .reader
@@ -387,13 +421,11 @@ mod tests {
             serde_json::to_string(&StatusRequest::Status).unwrap(),
             r#"{"cmd":"status"}"#
         );
-        let r: StatusRequest =
-            serde_json::from_str(r#"{"cmd":"pair_code","code":"012345"}"#).unwrap();
-        assert_eq!(
-            r,
-            StatusRequest::PairCode {
-                code: "012345".into()
-            }
+        let r: StatusRequest = serde_json::from_str(r#"{"cmd":"pair","phone_id":null}"#).unwrap();
+        assert_eq!(r, StatusRequest::Pair { phone_id: None });
+        // The code is typed on the phone: there is no request to send it.
+        assert!(
+            serde_json::from_str::<StatusRequest>(r#"{"cmd":"pair_code","code":"1"}"#).is_err()
         );
     }
 
@@ -410,7 +442,9 @@ mod tests {
             StatusReply::Phones {
                 phones: vec![("id".into(), "name".into(), "1.2.3.4".into())],
             },
-            StatusReply::AwaitingCode,
+            StatusReply::ShowCode {
+                code: "012345".into(),
+            },
             StatusReply::Paired {
                 phone_name: "p".into(),
             },

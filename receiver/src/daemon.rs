@@ -15,7 +15,9 @@
 //! - **status socket** ([`serve_status`]): each client's requests are
 //!   forwarded to the control thread, which answers them.
 //! - **pairing** (`phonecam pair`): one worker thread at a time runs
-//!   `pair_begin` / `confirm` and saves `pairing.json`; the control thread then
+//!   `pair_begin`, hands the code to the CLI (`show_code`; the user types it
+//!   on the phone) and `wait_confirm`s the phone's `pair_confirm`. The
+//!   control thread saves `pairing.json` before `pair_ok` goes out, then
 //!   swaps the core's pairing in place ([`DaemonCore::set_pairing`]).
 //!
 //! Every input reaches the control thread through one bounded queue.
@@ -70,11 +72,13 @@ const INPUT_QUEUE: usize = 1024;
 /// Control-thread wake-up interval when no input arrives (timers).
 const TICK: Duration = Duration::from_millis(100);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-/// Pair (connect + 5 s exchange) and PairCode (5 s confirm + save).
+/// Pair: connect + the 5 s pre-code exchange, until `show_code` (or an error).
 const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
-/// A pairing waiting for its code is dropped after this (the phone's own
-/// pairing window is 2 min too).
-pub const PAIR_CODE_WAIT: Duration = Duration::from_secs(120);
+/// A pairing waiting for the phone's confirmation is dropped after this (the
+/// phone's own pairing window, 2 min, normally ends it first).
+pub const PAIR_CODE_WAIT: Duration = Duration::from_secs(125);
+/// The pairing worker waits this long for the control thread to save.
+const PAIR_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct DaemonConfig {
     pub width: u32,
@@ -262,11 +266,9 @@ impl DaemonCore {
                     }
                     // Pairing needs I/O: the shell runs it (see `pair_target`
                     // and `set_pairing`).
-                    StatusRequest::Pair { .. } | StatusRequest::PairCode { .. } => {
-                        StatusReply::Error {
-                            msg: "pairing is not available here".into(),
-                        }
-                    }
+                    StatusRequest::Pair { .. } => StatusReply::Error {
+                        msg: "pairing is not available here".into(),
+                    },
                 };
                 let _ = reply.send(r);
             }
@@ -554,9 +556,6 @@ impl DaemonCore {
 
 // ---------------------------------------------------------------- I/O shell
 
-/// A pairing worker's reply channel for the typed code.
-type CodeTx = mpsc::Sender<(String, mpsc::Sender<StatusReply>)>;
-
 enum ShellInput {
     Core(DaemonInput),
     /// A status-socket request; `closed` disconnects when its client leaves.
@@ -569,6 +568,13 @@ enum ShellInput {
     SessionUp(u64, SessionHandle),
     Session(u64, SessionEvent),
     ConnectFailed(u64, String),
+    /// Pairing job `job` verified the phone's confirmation: save `pairing`
+    /// (before `pair_ok` goes out) and answer on `ack`.
+    PairSave {
+        job: u64,
+        pairing: Pairing,
+        ack: mpsc::Sender<Result<(), String>>,
+    },
     /// Pairing job `job` is over; on success the new pairing (already saved)
     /// and the client waiting for `Paired`.
     PairEnded {
@@ -589,31 +595,69 @@ impl DaemonSender {
         self.0.send(ShellInput::Core(input)).is_ok()
     }
 
-    /// Ask the daemon and wait for its reply. `closed` (for `Pair`) tells a
-    /// waiting pairing that its client went away.
+    /// Ask the daemon and wait for its (first) reply. `closed` (for `Pair`)
+    /// tells a waiting pairing that its client went away: it reports
+    /// `Disconnected` once the sender is dropped.
     pub fn request(&self, req: StatusRequest, closed: Option<Receiver<()>>) -> StatusReply {
         let timeout = match req {
-            StatusRequest::Pair { .. } | StatusRequest::PairCode { .. } => PAIR_REPLY_TIMEOUT,
+            StatusRequest::Pair { .. } => PAIR_REPLY_TIMEOUT,
             _ => STATUS_TIMEOUT,
         };
         let (tx, rx) = mpsc::channel();
         if self.0.send(ShellInput::Request(req, tx, closed)).is_err() {
-            return StatusReply::Error {
-                msg: "the daemon is stopping".into(),
-            };
+            return error("the daemon is stopping");
         }
         rx.recv_timeout(timeout)
-            .unwrap_or_else(|_| StatusReply::Error {
-                msg: "the daemon did not answer".into(),
-            })
+            .unwrap_or_else(|_| error("the daemon did not answer"))
+    }
+
+    /// `pair` over the status socket: `show_code` goes to the client as an
+    /// interim reply, then this waits for the final one (`paired` / `error`).
+    /// The pairing is cancelled if the client leaves meanwhile.
+    pub fn pair(&self, req: StatusRequest, conn: &status::ClientConn) -> StatusReply {
+        // Dropping `alive` tells the worker its client left.
+        let (alive, closed) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        if self
+            .0
+            .send(ShellInput::Request(req, tx, Some(closed)))
+            .is_err()
+        {
+            return error("the daemon is stopping");
+        }
+        let first = rx
+            .recv_timeout(PAIR_REPLY_TIMEOUT)
+            .unwrap_or_else(|_| error("the daemon did not answer"));
+        if !matches!(first, StatusReply::ShowCode { .. }) {
+            return first;
+        }
+        if conn.send(&first).is_err() {
+            return error("client gone"); // dropping `alive` cancels the pairing
+        }
+        let end = Instant::now() + PAIR_CODE_WAIT + PAIR_REPLY_TIMEOUT;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(r) => return r,
+                Err(RecvTimeoutError::Disconnected) => return error("the pairing ended"),
+                Err(RecvTimeoutError::Timeout) => {
+                    if conn.peer_closed() {
+                        drop(alive);
+                        return error("client gone");
+                    }
+                    if Instant::now() >= end {
+                        return error("the daemon did not answer");
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Serve the status socket at `path`, answering from the daemon behind `input`.
 pub fn serve_status(path: &Path, input: DaemonSender) -> anyhow::Result<StatusServer> {
-    status::serve(path, move |req, conn| {
-        let closed = matches!(req, StatusRequest::Pair { .. }).then(|| conn.closed_signal());
-        input.request(req, closed)
+    status::serve(path, move |req, conn| match req {
+        StatusRequest::Pair { .. } => input.pair(req, conn),
+        req => input.request(req, None),
     })
 }
 
@@ -916,25 +960,32 @@ fn spawn_connect(
 /// The pairing in progress (at most one).
 struct PairJob {
     id: u64,
-    code_tx: CodeTx,
+    /// Dropping it (a `Forget`) cancels the worker.
+    _cancel: mpsc::Sender<()>,
 }
 
-/// Runs one pairing: `pair_begin`, wait for the code, `confirm`, save.
+/// Runs one pairing: `pair_begin`, show the code, `wait_confirm` (the control
+/// thread saves), report.
 struct PairWorker {
     job: u64,
     addr: SocketAddr,
     pc_id: String,
     /// The phone the user chose (`--phone`), checked against its `hello`.
     want_phone: Option<String>,
-    /// The client's `Pair` request.
+    /// The client's `Pair` request: `ShowCode`, then `Paired` (sent by the
+    /// control thread) or an error.
     reply: mpsc::Sender<StatusReply>,
     closed: Option<Receiver<()>>,
-    code_rx: Receiver<(String, mpsc::Sender<StatusReply>)>,
+    cancel: Receiver<()>,
     tx: SyncSender<ShellInput>,
 }
 
 fn error(msg: impl Into<String>) -> StatusReply {
     StatusReply::Error { msg: msg.into() }
+}
+
+fn gone(r: &Receiver<()>) -> bool {
+    matches!(r.try_recv(), Err(mpsc::TryRecvError::Disconnected))
 }
 
 impl PairWorker {
@@ -944,12 +995,6 @@ impl PairWorker {
             job: self.job,
             paired,
         });
-    }
-
-    fn client_left(&self) -> bool {
-        self.closed
-            .as_ref()
-            .is_some_and(|c| matches!(c.try_recv(), Err(mpsc::TryRecvError::Disconnected)))
     }
 
     fn pair(&self) -> Option<(Pairing, mpsc::Sender<StatusReply>)> {
@@ -972,42 +1017,51 @@ impl PairWorker {
             }
         }
         info!(
-            "pairing with {} ({}): waiting for the code",
+            "pairing with {} ({}): waiting for the code to be typed on the phone",
             pip.phone_name(),
             pip.phone_id()
         );
-        if self.reply.send(StatusReply::AwaitingCode).is_err() {
+        let code = pip.code().to_string();
+        if self.reply.send(StatusReply::ShowCode { code }).is_err() {
             return None;
         }
         let deadline = Instant::now() + PAIR_CODE_WAIT;
-        let (code, reply) = loop {
-            match self.code_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(c) => break c,
-                Err(RecvTimeoutError::Disconnected) => return None,
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.client_left() {
-                        info!("pairing abandoned: the client left");
-                        return None;
-                    }
-                    if Instant::now() >= deadline {
-                        info!("no code within {PAIR_CODE_WAIT:?}; pairing dropped");
-                        return None;
-                    }
-                }
+        let keep_waiting = || {
+            if self.closed.as_ref().is_some_and(gone) {
+                info!("pairing abandoned: the client left");
+                return false;
+            }
+            if gone(&self.cancel) {
+                info!("pairing cancelled");
+                return false;
+            }
+            if Instant::now() >= deadline {
+                info!("no confirmation within {PAIR_CODE_WAIT:?}; pairing dropped");
+                return false;
+            }
+            true
+        };
+        // Saved by the control thread, so a racing Forget cannot leave disk
+        // and state disagreeing; only then does pair_ok go out.
+        let save = |p: &Pairing| -> anyhow::Result<()> {
+            let (ack, done) = mpsc::channel();
+            self.tx
+                .send(ShellInput::PairSave {
+                    job: self.job,
+                    pairing: p.clone(),
+                    ack,
+                })
+                .map_err(|_| anyhow::anyhow!("the daemon is stopping"))?;
+            match done.recv_timeout(PAIR_SAVE_TIMEOUT) {
+                Ok(r) => r.map_err(anyhow::Error::msg),
+                Err(_) => anyhow::bail!("the daemon did not save the pairing"),
             }
         };
-        match pip.confirm(&code) {
-            // The control thread saves it, so a racing Forget cannot leave
-            // disk and state disagreeing.
-            Ok(p) => Some((p, reply)),
+        match pip.wait_confirm(keep_waiting, save) {
+            Ok(p) => Some((p, self.reply.clone())),
             Err(e) => {
                 info!("pairing failed: {e:#}");
-                let msg = if e.to_string() == "code mismatch" {
-                    "code mismatch — pairing aborted".to_string()
-                } else {
-                    format!("{e:#}")
-                };
-                let _ = reply.send(error(msg));
+                let _ = self.reply.send(error(format!("{e:#}")));
                 None
             }
         }
@@ -1037,22 +1091,9 @@ impl Shell {
     ) -> Vec<Action> {
         match req {
             StatusRequest::Pair { phone_id } => {
-                // On success the worker answers (AwaitingCode or an error).
+                // On success the worker answers (ShowCode or an error).
                 if let Some(r) = self.start_pairing(phone_id, reply.clone(), closed) {
                     let _ = reply.send(r);
-                }
-                Vec::new()
-            }
-            StatusRequest::PairCode { code } => {
-                match &self.pair_job {
-                    None => {
-                        let _ = reply.send(error("no pairing in progress; run `phonecam pair`"));
-                    }
-                    Some(j) => {
-                        if let Err(mpsc::SendError((_, reply))) = j.code_tx.send((code, reply)) {
-                            let _ = reply.send(error("the pairing is over; start again"));
-                        }
-                    }
                 }
                 Vec::new()
             }
@@ -1066,7 +1107,7 @@ impl Shell {
                 }
                 _ => {
                     info!("pairing forgotten");
-                    // Dropping the job's code channel makes its worker abort.
+                    // Dropping the job's cancel channel makes its worker abort.
                     if self.pair_job.take().is_some() {
                         info!("pairing in progress cancelled");
                     }
@@ -1096,7 +1137,7 @@ impl Shell {
             Err(r) => return Some(*r),
         };
         self.jobs += 1;
-        let (code_tx, code_rx) = mpsc::channel();
+        let (cancel_tx, cancel) = mpsc::channel();
         let worker = PairWorker {
             job: self.jobs,
             addr,
@@ -1107,7 +1148,7 @@ impl Shell {
             want_phone: phone_id,
             reply,
             closed,
-            code_rx,
+            cancel,
             tx: self.tx.clone(),
         };
         info!("pairing: contacting {addr}");
@@ -1118,7 +1159,7 @@ impl Shell {
             Ok(_) => {
                 self.pair_job = Some(PairJob {
                     id: self.jobs,
-                    code_tx,
+                    _cancel: cancel_tx,
                 });
                 None
             }
@@ -1126,9 +1167,22 @@ impl Shell {
         }
     }
 
+    /// A pairing worker verified the phone's confirmation. Only the current
+    /// job may save (a `Forget` since then cancelled it); saving happens here,
+    /// on the control thread, so it cannot race a `Forget`.
+    fn pair_save(&mut self, job: u64, p: &Pairing) -> Result<(), String> {
+        if !self.pair_job.as_ref().is_some_and(|j| j.id == job) {
+            return Err("pairing cancelled by `phonecam forget`".into());
+        }
+        save_pairing(&self.pairing_path, p).map_err(|e| {
+            warn!("pairing confirmed but not saved: {e:#}");
+            format!("pairing not saved: {e:#}")
+        })
+    }
+
     /// A pairing worker finished. Only the current job may install its
-    /// pairing (a `Forget` since then cancelled it); saving happens here, on
-    /// the control thread, so disk and state change together.
+    /// (already saved) pairing: a `Forget` since then cancelled it and
+    /// deleted the file.
     fn pair_ended(
         &mut self,
         job: u64,
@@ -1144,11 +1198,6 @@ impl Shell {
         };
         if !current {
             let _ = reply.send(error("pairing cancelled by `phonecam forget`"));
-            return Vec::new();
-        }
-        if let Err(e) = save_pairing(&self.pairing_path, &p) {
-            warn!("pairing succeeded but was not saved: {e:#}");
-            let _ = reply.send(error(format!("pairing not saved: {e:#}")));
             return Vec::new();
         }
         info!("paired with {} ({})", p.phone_name, p.phone_id);
@@ -1253,6 +1302,10 @@ fn control_loop(mut sh: Shell, rx: Receiver<ShellInput>) {
                 sh.core.handle(DaemonInput::ConnectFailed(e), now)
             }
             Ok(ShellInput::Session(..) | ShellInput::ConnectFailed(..)) => Vec::new(),
+            Ok(ShellInput::PairSave { job, pairing, ack }) => {
+                let _ = ack.send(sh.pair_save(job, &pairing));
+                Vec::new()
+            }
             Ok(ShellInput::PairEnded { job, paired }) => sh.pair_ended(job, paired, now),
             Ok(ShellInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => sh.core.tick(now),

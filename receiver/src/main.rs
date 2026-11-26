@@ -33,7 +33,7 @@ enum Command {
     Daemon(Args),
     /// Pair with a phone (press "Pair new PC" in the phone app first).
     Pair {
-        /// The phone's id, when several phones are in pairing range.
+        /// The phone's id, when several phones are found on the network.
         #[arg(long)]
         phone: Option<String>,
     },
@@ -128,15 +128,7 @@ fn client_command(cmd: Command) -> anyhow::Result<()> {
     let mut client = StatusClient::connect(&socket_path()?)?;
     match cmd {
         Command::Daemon(_) => unreachable!("not a client command"),
-        Command::Pair { phone } => {
-            let stdin = std::io::stdin();
-            cli::pair(
-                &mut client,
-                phone,
-                &mut stdin.lock(),
-                &mut std::io::stdout(),
-            )
-        }
+        Command::Pair { phone } => cli::pair(&mut client, phone, &mut std::io::stdout()),
         Command::Status { json } => match client.request(&StatusRequest::Status)? {
             StatusReply::Status(s) if json => {
                 println!("{}", serde_json::to_string_pretty(&s)?);

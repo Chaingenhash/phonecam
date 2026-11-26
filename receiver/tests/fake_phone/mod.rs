@@ -3,6 +3,11 @@
 //! Listens on `127.0.0.1:0` and serves each connection on its own thread:
 //! `hello` on connect, `auth` → `auth_ok`/`auth_fail`, the full commit-then-reveal
 //! pairing flow, `ping` → `pong`, `start` → `started`, `stop` → `stopped`.
+//!
+//! Pairing: after `pair_reveal` the phone asks for the code the PC shows; a
+//! test types it with [`FakePhone::enter_code`]. A match sends `pair_confirm`
+//! (`phone-confirm` MAC); the PC's `pair_ok` (`pc-confirm` MAC) then saves the
+//! pairing. Three wrong codes (or bad `pair_ok` MACs) end pairing mode.
 //! Unknown messages are ignored; any other message before authentication closes
 //! the connection, as does 5 s without inbound traffic.
 #![allow(dead_code)]
@@ -33,8 +38,8 @@ pub enum Tamper {
     None,
     /// `auth_ok` carries a MAC that does not verify (a phone without the secret).
     BadAuthOkMac,
-    /// `pair_ok` carries a MAC that does not verify.
-    BadPairOkMac,
+    /// `pair_confirm` carries a MAC that does not verify.
+    BadPairConfirmMac,
     /// `pair_pub` is the all-zero (low-order) point, so the X25519 shared
     /// secret is all zeros; the PC must abort.
     LowOrderPhonePub,
@@ -85,12 +90,39 @@ pub struct StreamParams {
 
 type Writer = Arc<Mutex<TcpStream>>;
 
+/// What [`FakePhone::enter_code`] did with the typed code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeEntry {
+    /// Matched: `pair_confirm` sent.
+    Confirmed,
+    /// Did not match; the user may type again.
+    Wrong,
+    /// Third wrong code: `pair_abort` sent, pairing mode over.
+    Aborted,
+    /// No pairing is waiting for a code.
+    NotAsking,
+}
+
+/// A pairing whose code the phone is asking for (or has confirmed).
+struct PendingPair {
+    conn: u32,
+    writer: Writer,
+    stream: TcpStream,
+    pc_name: String,
+    code: String,
+    confirm_key: Key32,
+    /// `pair_confirm` sent; waiting for `pair_ok`.
+    confirmed: bool,
+}
+
 struct State {
     cfg: FakePhoneConfig,
     received: Vec<Msg>,
     pairing_until: Option<Instant>,
     failed_confirms: u32,
-    code: Option<String>,
+    /// The connection holding the pairing lock (one pairing at a time).
+    pairing_conn: Option<u32>,
+    pending: Option<PendingPair>,
     /// `Some((params, ssrc))` while the camera runs. `streaming: true` in the
     /// config starts it with `params == None`.
     streaming: Option<(Option<StreamParams>, u32)>,
@@ -129,7 +161,8 @@ impl FakePhone {
             cfg,
             received: Vec::new(),
             failed_confirms: 0,
-            code: None,
+            pairing_conn: None,
+            pending: None,
             silent: false,
             conns: Vec::new(),
             controller: None,
@@ -213,9 +246,61 @@ impl FakePhone {
         self.state.lock().unwrap().silent = silent;
     }
 
-    /// The 6-digit code the phone shows after `pair_reveal`.
-    pub fn displayed_code(&self) -> Option<String> {
-        self.state.lock().unwrap().code.clone()
+    /// `Some(pc_name)` while the phone asks for the code (after a checked
+    /// `pair_reveal`, before a matching code was typed).
+    pub fn asking_code(&self) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.pending
+            .as_ref()
+            .filter(|p| !p.confirmed)
+            .map(|p| p.pc_name.clone())
+    }
+
+    /// Wait until the phone asks for the code.
+    pub fn wait_asking_code(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if self.asking_code().is_some() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// The user types `typed` into the phone's code field and taps Pair.
+    pub fn enter_code(&self, typed: &str) -> CodeEntry {
+        let mut s = self.state.lock().unwrap();
+        let open = pairing_open(&s);
+        let tamper = s.cfg.tamper;
+        let Some(p) = s.pending.as_mut().filter(|p| !p.confirmed && open) else {
+            return CodeEntry::NotAsking;
+        };
+        if typed.trim() == p.code {
+            p.confirmed = true;
+            let mut mac = confirm_mac(&p.confirm_key, "phone-confirm");
+            if tamper == Tamper::BadPairConfirmMac {
+                mac[0] ^= 1;
+            }
+            let w = p.writer.clone();
+            drop(s);
+            let _ = write_msg(
+                &mut *w.lock().unwrap(),
+                &Msg::PairConfirm {
+                    mac: hex::encode(mac),
+                },
+            );
+            return CodeEntry::Confirmed;
+        }
+        if record_failure(&mut s) {
+            let p = s.pending.take().unwrap();
+            s.pairing_conn = None;
+            drop(s);
+            let _ = write_msg(&mut *p.writer.lock().unwrap(), &Msg::PairAbort);
+            let _ = p.stream.shutdown(Shutdown::Both);
+            return CodeEntry::Aborted;
+        }
+        CodeEntry::Wrong
     }
 
     /// The secret stored by the last successful pairing (or the configured one).
@@ -261,6 +346,17 @@ fn pairing_open(st: &State) -> bool {
     st.pairing_until.is_some_and(|t| Instant::now() < t)
 }
 
+/// Count a failed confirmation; true (and pairing mode over) at the third.
+fn record_failure(st: &mut State) -> bool {
+    st.failed_confirms += 1;
+    if st.failed_confirms >= MAX_FAILED_CONFIRMS {
+        st.pairing_until = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn hex32(s: &str) -> Option<[u8; 32]> {
     let mut b = [0u8; 32];
     hex::decode_to_slice(s, &mut b).ok().map(|_| b)
@@ -272,13 +368,15 @@ enum Pair {
     /// `pair_start` seen, `pair_pub` sent.
     Committed {
         pc_id: String,
+        pc_name: String,
         pc_commit: String,
         phone_priv: StaticSecret,
         phone_pub: [u8; 32],
     },
-    /// `pair_reveal` checked, code displayed.
+    /// `pair_reveal` checked; the phone asks for the code (`State::pending`).
     Revealed {
         pc_id: String,
+        pc_name: String,
         secret: Key32,
         confirm_key: Key32,
     },
@@ -288,11 +386,12 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
     let _ = stream.set_nodelay(true);
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
     let nonce: [u8; 32] = rand::random();
-    {
+    let me = {
         let mut s = st.lock().unwrap();
         s.connections += 1;
         s.conns.push(stream.try_clone().unwrap());
-    }
+        s.connections
+    };
     let reply = |m: Msg| -> bool {
         if st.lock().unwrap().silent {
             return true;
@@ -391,12 +490,17 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
             }
             Msg::PairStart {
                 pc_id,
-                pc_name: _,
+                pc_name,
                 pc_commit,
             } if !authed && matches!(pair, Pair::Idle) => {
                 let (open, tamper) = {
-                    let s = st.lock().unwrap();
-                    (pairing_open(&s), s.cfg.tamper)
+                    let mut s = st.lock().unwrap();
+                    // Closed window, or another connection is pairing: refuse.
+                    let open = pairing_open(&s) && s.pairing_conn.is_none_or(|c| c == me);
+                    if open {
+                        s.pairing_conn = Some(me);
+                    }
+                    (open, s.cfg.tamper)
                 };
                 if !open {
                     reply(Msg::PairRefused);
@@ -413,6 +517,7 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
                     });
                     pair = Pair::Committed {
                         pc_id,
+                        pc_name,
                         pc_commit,
                         phone_priv,
                         phone_pub,
@@ -423,6 +528,7 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
             Msg::PairReveal { pc_pub } if matches!(pair, Pair::Committed { .. }) => {
                 let Pair::Committed {
                     pc_id,
+                    pc_name,
                     pc_commit,
                     phone_priv,
                     phone_pub,
@@ -441,61 +547,64 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
                     break;
                 }
                 let keys = derive_pair_keys(shared.as_bytes(), &nonce, &pc_pub, &phone_pub);
-                st.lock().unwrap().code = Some(pair_code(&keys.confirm_key));
+                st.lock().unwrap().pending = Some(PendingPair {
+                    conn: me,
+                    writer: writer.clone(),
+                    stream: stream.try_clone().unwrap(),
+                    pc_name: pc_name.clone(),
+                    code: pair_code(&keys.confirm_key),
+                    confirm_key: keys.confirm_key,
+                    confirmed: false,
+                });
                 pair = Pair::Revealed {
                     pc_id,
+                    pc_name,
                     secret: keys.secret,
                     confirm_key: keys.confirm_key,
                 };
                 true
             }
-            Msg::PairConfirm { mac } if matches!(pair, Pair::Revealed { .. }) => {
+            // The PC's answer to our pair_confirm (sent by `enter_code`).
+            Msg::PairOk { mac } if matches!(pair, Pair::Revealed { .. }) => {
                 let Pair::Revealed {
                     pc_id,
+                    pc_name: _,
                     secret,
                     confirm_key,
                 } = std::mem::replace(&mut pair, Pair::Idle)
                 else {
                     unreachable!()
                 };
-                if verify(&confirm_mac(&confirm_key, "pc-confirm"), &mac) {
-                    let (old, tamper) = {
-                        let mut s = st.lock().unwrap();
-                        s.cfg.paired_secret = Some(secret);
-                        s.cfg.paired_pc_id = Some(pc_id);
-                        s.pairing_until = None;
-                        s.code = None;
-                        (s.controller.take(), s.cfg.tamper)
-                    };
+                let mut s = st.lock().unwrap();
+                let confirmed = s
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.conn == me && p.confirmed);
+                s.pending = None;
+                s.pairing_conn = None;
+                if confirmed && verify(&confirm_mac(&confirm_key, "pc-confirm"), &mac) {
+                    s.cfg.paired_secret = Some(secret);
+                    s.cfg.paired_pc_id = Some(pc_id);
+                    s.pairing_until = None;
+                    let old = s.controller.take();
+                    drop(s);
                     // One PC per phone: pairing drops the existing controller.
                     if let Some(old) = old {
                         let _ = old.lock().unwrap().shutdown(Shutdown::Both);
                     }
-                    let mut mac = confirm_mac(&confirm_key, "phone-confirm");
-                    if tamper == Tamper::BadPairOkMac {
-                        mac[0] ^= 1;
-                    }
                     // Back to an ordinary unauthenticated connection: a fresh 5 s.
                     opened = Instant::now();
-                    reply(Msg::PairOk {
-                        mac: hex::encode(mac),
-                    })
+                    true
                 } else {
-                    let mut s = st.lock().unwrap();
-                    s.failed_confirms += 1;
-                    s.code = None;
-                    if s.failed_confirms >= MAX_FAILED_CONFIRMS {
-                        s.pairing_until = None;
+                    if confirmed {
+                        record_failure(&mut s);
                     }
                     drop(s);
                     reply(Msg::PairAbort);
                     false
                 }
             }
-            Msg::PairAbort => {
-                st.lock().unwrap().code = None;
-                false
-            }
+            Msg::PairAbort => false,
             Msg::Ping { pc_us } if authed => reply(Msg::Pong {
                 pc_us,
                 phone_us: mono_us(),
@@ -545,6 +654,12 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
 
     let _ = stream.shutdown(Shutdown::Both);
     let mut s = st.lock().unwrap();
+    if s.pending.as_ref().is_some_and(|p| p.conn == me) {
+        s.pending = None;
+    }
+    if s.pairing_conn == Some(me) {
+        s.pairing_conn = None;
+    }
     if s.controller
         .as_ref()
         .is_some_and(|c| Arc::ptr_eq(c, &writer))

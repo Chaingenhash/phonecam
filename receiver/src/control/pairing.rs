@@ -2,12 +2,15 @@
 //! commit-then-reveal exchange.
 //!
 //! [`pair_begin`] runs `hello → pair_start → pair_pub → pair_reveal` under one
-//! 5 s deadline (the phone is untrusted until the code matches) and computes
-//! the code. It then waits for the human with no timeout of its own: the
-//! phone's 2-minute pairing window bounds it. [`PairingInProgress::confirm`]
-//! compares the typed code locally, sends `pair_confirm` and waits ≤ 5 s for a
-//! `pair_ok` whose MAC verifies. Dropping an unfinished pairing sends
-//! `pair_abort`.
+//! 5 s deadline (the phone is untrusted until it confirms) and computes the
+//! code. The PC *shows* the code; the user types it on the phone, which
+//! compares it with its own. [`PairingInProgress::wait_confirm`] then waits,
+//! with no timeout of its own (the phone's 2-minute pairing window bounds it),
+//! for the phone's `pair_confirm` (`phone-confirm` MAC). Only a MAC that
+//! verifies proves the phone derived the same keys *and* the user typed this
+//! PC's code into it; the PC then saves and answers `pair_ok` (`pc-confirm`
+//! MAC), which the phone checks before saving. Dropping an unfinished pairing
+//! sends `pair_abort`.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -28,8 +31,10 @@ use super::proto::{write_msg, Msg};
 
 /// Bound on everything before the code is shown (hello … pair_reveal).
 pub const PAIR_DEADLINE: Duration = Duration::from_secs(5);
-/// How long `confirm` waits for `pair_ok`.
-pub const CONFIRM_DEADLINE: Duration = Duration::from_secs(5);
+/// Once the first byte of a message arrives, the rest must follow within this.
+pub const FRAME_DEADLINE: Duration = Duration::from_secs(5);
+/// How often `wait_confirm` asks its caller whether to keep waiting.
+const POLL: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -146,7 +151,7 @@ pub fn save_pairing(path: &Path, p: &Pairing) -> anyhow::Result<()> {
     })
 }
 
-/// A pairing whose code is known, waiting for the human to type it.
+/// A pairing whose code is known, waiting for the human to type it on the phone.
 pub struct PairingInProgress {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -155,8 +160,11 @@ pub struct PairingInProgress {
     pc_id: String,
     phone_id: String,
     phone_name: String,
-    /// `pair_confirm` or `pair_abort` already sent; Drop must not abort.
+    /// `pair_ok` or `pair_abort` already sent (or the phone aborted); Drop
+    /// must not abort.
     finished: bool,
+    /// Test hook: send a `pair_ok` whose MAC does not verify.
+    tamper_pair_ok: bool,
 }
 
 /// Connect to the phone and run the pairing exchange up to the code.
@@ -212,6 +220,7 @@ fn begin(
         phone_id,
         phone_name,
         finished: false,
+        tamper_pair_ok: false,
     })
 }
 
@@ -284,7 +293,7 @@ fn pre_code(
 }
 
 impl PairingInProgress {
-    /// The 6-digit code; the phone shows the same one.
+    /// The 6-digit code to show the user, who types it on the phone.
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -299,75 +308,95 @@ impl PairingInProgress {
         &self.phone_name
     }
 
-    /// Finish with the code the user typed (surrounding whitespace ignored).
+    /// Wait for the phone's `pair_confirm` (sent once the user typed the
+    /// right code on it), then finish.
     ///
-    /// Mismatch → `pair_abort` is sent and the error is `"code mismatch"`.
-    /// Match → `pair_confirm`, then `pair_ok` must arrive within
-    /// [`CONFIRM_DEADLINE`] with a MAC that verifies. Only then is a
-    /// [`Pairing`] returned (the caller saves it).
-    pub fn confirm(mut self, typed: &str) -> anyhow::Result<Pairing> {
-        // The phone may have given up while the human was reading the code.
-        self.check_phone_still_pairing()?;
-        if typed.trim() != self.code {
-            self.finished = true;
-            let _ = write_msg(&mut self.writer, &Msg::PairAbort);
-            bail!("code mismatch");
-        }
-        let mac = confirm_mac(&self.keys.confirm_key, "pc-confirm");
-        write_msg(
-            &mut self.writer,
-            &Msg::PairConfirm {
-                mac: hex::encode(mac),
-            },
-        )
-        .context("sending pair_confirm")?;
-        self.finished = true;
-
-        let want = confirm_mac(&self.keys.confirm_key, "phone-confirm");
-        let mut timed = DeadlineReader {
-            inner: &mut self.reader,
-            deadline: Instant::now() + CONFIRM_DEADLINE,
-        };
-        loop {
-            match read_timed(&mut timed).context("waiting for pair_ok")? {
-                Msg::PairOk { mac } if verify(&want, &mac) => break,
-                Msg::PairOk { .. } => {
-                    bail!("phone's pair_ok MAC does not verify; pairing not saved")
-                }
-                Msg::PairAbort => bail!("phone aborted pairing (it rejected the confirmation)"),
-                Msg::Unknown => continue,
-                other => bail!("expected pair_ok, got {other:?}"),
+    /// No timeout of its own: the phone closes the connection when its
+    /// pairing window ends. Every [`POLL`] while nothing arrives,
+    /// `keep_waiting` is asked; `false` cancels (`pair_abort` is sent).
+    ///
+    /// A `pair_confirm` whose MAC does not verify → `pair_abort`, error,
+    /// nothing saved. One that verifies → `save` is called with the new
+    /// [`Pairing`]; if it fails, `pair_abort` is sent and its error returned;
+    /// otherwise `pair_ok` is sent and the pairing returned.
+    pub fn wait_confirm(
+        mut self,
+        mut keep_waiting: impl FnMut() -> bool,
+        save: impl FnOnce(&Pairing) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Pairing> {
+        let mac = loop {
+            if !self.wait_readable(&mut keep_waiting)? {
+                bail!("pairing cancelled");
             }
+            let mut timed = DeadlineReader {
+                inner: &mut self.reader,
+                deadline: Instant::now() + FRAME_DEADLINE,
+            };
+            match read_timed(&mut timed).context("reading from the phone")? {
+                Msg::PairConfirm { mac } => break mac,
+                Msg::PairAbort => {
+                    self.finished = true;
+                    bail!("phone aborted pairing (wrong code typed 3 times, or pairing cancelled on the phone)")
+                }
+                Msg::Unknown => continue,
+                other => bail!("expected pair_confirm, got {other:?}"),
+            }
+        };
+        let want = confirm_mac(&self.keys.confirm_key, "phone-confirm");
+        if !verify(&want, &mac) {
+            bail!("phone's pair_confirm MAC does not verify; pairing not saved");
         }
-        Ok(Pairing {
+        let pairing = Pairing {
             pc_id: self.pc_id.clone(),
             phone_id: self.phone_id.clone(),
             phone_name: self.phone_name.clone(),
             secret_b64: B64.encode(self.keys.secret),
-        })
+        };
+        // Dropping `self` on error sends pair_abort: the phone saves nothing.
+        save(&pairing)?;
+        let mut mac = confirm_mac(&self.keys.confirm_key, "pc-confirm");
+        if self.tamper_pair_ok {
+            mac[0] ^= 1;
+        }
+        self.finished = true;
+        if let Err(e) = write_msg(
+            &mut self.writer,
+            &Msg::PairOk {
+                mac: hex::encode(mac),
+            },
+        ) {
+            // Saved here; the phone did not get its confirmation and will
+            // reject this pairing (`phonecam status` shows "rejected").
+            log::warn!("pairing saved, but pair_ok could not be sent: {e}");
+        }
+        Ok(pairing)
     }
 
-    /// Without blocking: fail if the phone already aborted or closed.
-    fn check_phone_still_pairing(&mut self) -> anyhow::Result<()> {
+    /// Block until the phone sends something (`Ok(true)`) or `keep_waiting`
+    /// says stop (`Ok(false)`). EOF is an error: the pairing window is over.
+    fn wait_readable(&mut self, keep_waiting: &mut impl FnMut() -> bool) -> anyhow::Result<bool> {
         loop {
-            self.writer.set_nonblocking(true)?;
-            let peek = self.reader.fill_buf().map(|b| b.is_empty());
-            self.writer.set_nonblocking(false)?;
-            match peek {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(e).context("pairing connection lost"),
-                Ok(true) => bail!("phone closed the pairing connection (pairing window over?)"),
-                Ok(false) => {}
+            if !self.reader.buffer().is_empty() {
+                return Ok(true);
             }
-            // Something arrived: read it (the rest of the frame is on its way).
-            let mut timed = DeadlineReader {
-                inner: &mut self.reader,
-                deadline: Instant::now() + CONFIRM_DEADLINE,
-            };
-            match read_timed(&mut timed).context("reading from the phone")? {
-                Msg::PairAbort => bail!("phone aborted pairing"),
-                Msg::Unknown => continue,
-                other => bail!("unexpected {other:?} while waiting for the code"),
+            if !keep_waiting() {
+                return Ok(false);
+            }
+            self.writer.set_read_timeout(Some(POLL))?;
+            match self.reader.fill_buf() {
+                Ok([]) => {
+                    self.finished = true;
+                    bail!("phone closed the pairing connection (pairing window over, or aborted)")
+                }
+                Ok(_) => return Ok(true),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e).context("pairing connection lost"),
             }
         }
     }
@@ -394,6 +423,12 @@ pub mod testing {
         pc_name: &str,
     ) -> anyhow::Result<PairingInProgress> {
         begin(addr, pc_id, pc_name, true)
+    }
+
+    /// Make [`PairingInProgress::wait_confirm`] send a `pair_ok` whose MAC
+    /// does not verify.
+    pub fn tamper_pair_ok(p: &mut PairingInProgress) {
+        p.tamper_pair_ok = true;
     }
 }
 
