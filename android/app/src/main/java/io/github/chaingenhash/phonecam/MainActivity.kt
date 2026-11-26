@@ -2,39 +2,42 @@ package io.github.chaingenhash.phonecam
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
+import android.os.SystemClock
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.TextView
-import io.github.chaingenhash.phonecam.stream.StreamConfig
 
 /**
- * Host/port/resolution, Start/Stop, status line. Headless control via intent extras:
- * `--es host H --ei port P [--ei height 1080] --ez autostart true` starts; `--ez stop true` stops.
+ * Status line, paired PC, **Pair new PC** (2-min pairing mode; the 6-digit code
+ * is shown large) and **Forget PC**. Opening the app starts ready mode (the
+ * camera foreground service must start while the app is visible).
+ * Headless control: `--ez ready true` starts ready mode, `--ez quit true` stops it.
  */
 class MainActivity : Activity() {
-    private lateinit var host: EditText
-    private lateinit var port: EditText
-    private lateinit var p1080: RadioButton
-    private lateinit var button: Button
     private lateinit var statusView: TextView
+    private lateinit var pairedView: TextView
+    private lateinit var pairButton: Button
+    private lateinit var forgetButton: Button
+    private lateinit var codeLabel: TextView
+    private lateinit var codeView: TextView
     private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { Prefs(this) }
     private var pendingStart = false
-    private val prefs by lazy { getSharedPreferences("phonecam", MODE_PRIVATE) }
 
     private val ticker = object : Runnable {
         override fun run() {
-            button.text = if (StreamService.running) "Stop" else "Start"
-            statusView.text = StreamService.status
+            render()
             handler.postDelayed(this, 1000)
         }
     }
@@ -42,58 +45,58 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = (16 * resources.displayMetrics.density).toInt()
-        host = EditText(this).apply {
-            hint = "PC IP address"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(prefs.getString("host", ""))
+        statusView = TextView(this).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f) }
+        pairedView = TextView(this).apply { setPadding(0, pad / 2, 0, pad) }
+        pairButton = Button(this).apply { setOnClickListener { onPairClicked() } }
+        forgetButton = Button(this).apply {
+            text = "Forget PC"
+            setOnClickListener { confirmForget() }
         }
-        port = EditText(this).apply {
-            hint = "port"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("port", 5004).toString())
+        codeLabel = TextView(this).apply { setPadding(0, pad * 2, 0, 0); gravity = Gravity.CENTER }
+        codeView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 72f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
         }
-        val p720 = RadioButton(this).apply { text = "720p"; id = 720 }
-        p1080 = RadioButton(this).apply { text = "1080p"; id = 1080 }
-        val res = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-            addView(p720); addView(p1080)
-            check(if (prefs.getInt("height", 720) == 1080) 1080 else 720)
-        }
-        button = Button(this).apply {
-            setOnClickListener { if (StreamService.running) StreamService.stop(this@MainActivity) else requestStart() }
-        }
-        statusView = TextView(this)
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
-            addView(host); addView(port); addView(res); addView(button); addView(statusView)
+            addView(statusView); addView(pairedView); addView(pairButton); addView(forgetButton)
+            addView(codeLabel); addView(codeView)
         })
-        handleIntent(intent)
+        handleIntent(intent, launch = true)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleIntent(intent)
+        handleIntent(intent, launch = false)
     }
 
-    override fun onResume() { super.onResume(); handler.post(ticker) }
-    override fun onPause() { handler.removeCallbacks(ticker); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        ReadyService.listener = ::render
+        handler.post(ticker)
+    }
 
-    private fun handleIntent(i: Intent) {
-        i.getStringExtra("host")?.let { host.setText(it) }
-        if (i.hasExtra("port")) port.setText(i.getIntExtra("port", 5004).toString())
-        if (i.hasExtra("height")) p1080.isChecked = i.getIntExtra("height", 720) == 1080
-        if (i.getBooleanExtra("stop", false)) {
-            Log.i(TAG, "activity: stop requested by intent")
-            StreamService.stop(this)
-        } else if (i.getBooleanExtra("autostart", false)) {
-            Log.i(TAG, "activity: autostart requested by intent")
-            requestStart()
+    override fun onPause() {
+        handler.removeCallbacks(ticker)
+        ReadyService.listener = null
+        super.onPause()
+    }
+
+    private fun handleIntent(i: Intent, launch: Boolean) {
+        when {
+            i.getBooleanExtra("quit", false) -> {
+                Log.i(TAG, "activity: quit requested by intent")
+                ReadyService.stop(this)
+            }
+            // Opening the app enters ready mode; a later intent only if it asks.
+            launch || i.getBooleanExtra("ready", false) -> requestReady()
         }
     }
 
-    private fun requestStart() {
+    private fun requestReady() {
         val missing = listOf(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
@@ -101,28 +104,71 @@ class MainActivity : Activity() {
             requestPermissions(missing.toTypedArray(), 1)
             return
         }
-        startStreaming()
+        ReadyService.start(this)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (!pendingStart) return
         pendingStart = false
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startStreaming()
-        else statusView.text = "camera permission denied"
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            ReadyService.start(this)
+        } else {
+            statusView.text = "Camera permission denied"
+        }
     }
 
-    private fun startStreaming() {
-        val h = host.text.toString().trim()
-        val p = port.text.toString().toIntOrNull()
-        if (h.isEmpty() || p == null || p !in 1..65535) {
-            statusView.text = "enter the PC's IP address and port"
-            return
+    private fun onPairClicked() {
+        if (ReadyService.pairingWindow.isOpen(SystemClock.elapsedRealtime())) {
+            ReadyService.cancelPairing()
+        } else {
+            if (!ReadyService.running) requestReady()
+            ReadyService.openPairing()
         }
-        val hd = p1080.isChecked
-        prefs.edit().putString("host", h).putInt("port", p).putInt("height", if (hd) 1080 else 720).apply()
-        val cfg = StreamConfig(host = h, port = p, width = if (hd) 1920 else 1280, height = if (hd) 1080 else 720)
-        StreamService.start(this, cfg)
+        render()
+    }
+
+    private fun confirmForget() {
+        val pc = prefs.pairing?.pcName ?: return
+        AlertDialog.Builder(this)
+            .setMessage("Forget $pc? It will have to pair again.")
+            .setPositiveButton("Forget") { _, _ ->
+                ReadyService.forget(this)
+                handler.postDelayed(::render, 300)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun render() {
+        val pc = prefs.pairing?.pcName
+        statusView.text = if (!ReadyService.running) {
+            "Not running"
+        } else {
+            ReadyService.status + (ReadyService.lastError?.let { " (last error: $it)" } ?: "")
+        }
+        pairedView.text = if (pc != null) "Paired with: $pc" else "No PC paired"
+        forgetButton.visibility = if (pc != null) View.VISIBLE else View.GONE
+
+        val until = ReadyService.pairingWindow.untilMs
+        val now = SystemClock.elapsedRealtime()
+        val left = if (until != null && now < until) (until - now) / 1000 else null
+        pairButton.text = if (left != null) "Cancel pairing (%d:%02d)".format(left / 60, left % 60) else "Pair new PC"
+        val code = ReadyService.code
+        when {
+            code != null -> {
+                codeLabel.text = "Type this code into  phonecam pair  on ${code.second}"
+                codeView.text = code.first
+            }
+            left != null -> {
+                codeLabel.text = "Pairing mode: run  phonecam pair  on the PC"
+                codeView.text = ""
+            }
+            else -> {
+                codeLabel.text = ""
+                codeView.text = ""
+            }
+        }
     }
 
     private companion object { const val TAG = "phonecam" }

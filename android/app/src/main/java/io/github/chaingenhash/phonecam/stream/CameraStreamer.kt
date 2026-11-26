@@ -14,25 +14,39 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
+import io.github.chaingenhash.phonecam.ready.StreamCounters
 import io.github.chaingenhash.phonecam.rtp.RtpPacketizer
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
-/** Wires back camera -> hardware H.264 encoder -> RTP packetizer -> UDP sender. */
+/**
+ * Wires back camera -> hardware H.264 encoder -> RTP packetizer -> UDP sender.
+ * [onCapturing] runs (on the camera thread) once frames flow, with the RTP SSRC.
+ */
 class CameraStreamer(
     private val ctx: Context,
     private val cfg: StreamConfig,
     private val onStatus: (String) -> Unit = {},
     private val onFatal: (String) -> Unit = {},
+    private val onCapturing: (ssrc: Int) -> Unit = {},
 ) {
     private val camThread = HandlerThread("phonecam-camera").apply { start() }
     private val camHandler = Handler(camThread.looper)
     private val camExecutor = Executor { camHandler.post(it) }
     private var encoder: H264Encoder? = null
-    private var sender: UdpSender? = null
+    @Volatile private var sender: UdpSender? = null
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     @Volatile private var stopped = false
+    private val ssrc = Random.nextInt()
+
+    // Cumulative, for the 2 s `stats` message (read from the service thread).
+    private val totalFrames = AtomicLong()
+    private val totalBytes = AtomicLong()
+
+    fun counters(): StreamCounters =
+        StreamCounters(totalFrames.get(), totalBytes.get(), sender?.droppedAccessUnits ?: 0L)
 
     // Stats; touched only on the encoder thread.
     private var windowStartMs = 0L
@@ -40,7 +54,6 @@ class CameraStreamer(
     private var windowBytes = 0L
 
     fun start() {
-        val ssrc = Random.nextInt()
         val packetizer = RtpPacketizer(ssrc)
         val udp = UdpSender(cfg.host, cfg.port).also { sender = it }
         Log.i(TAG, "streamer: start ${cfg.width}x${cfg.height}@${cfg.fps} -> ${cfg.host}:${cfg.port} ssrc=%08x".format(ssrc))
@@ -78,6 +91,8 @@ class CameraStreamer(
     }
 
     private fun countFrame(size: Int) {
+        totalFrames.incrementAndGet()
+        totalBytes.addAndGet(size.toLong())
         val now = SystemClock.elapsedRealtime()
         if (windowStartMs == 0L) windowStartMs = now
         windowFrames++
@@ -93,22 +108,10 @@ class CameraStreamer(
         }
     }
 
-    private fun pickBackCamera(mgr: CameraManager): String {
-        val backs = mgr.cameraIdList.filter {
-            mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        }
-        val best = backs.maxByOrNull { id ->
-            val px = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            if (px == null) 0L else px.width.toLong() * px.height
-        } ?: throw IllegalStateException("no back camera")
-        Log.i(TAG, "camera: back cameras ${backs.joinToString()}, using $best")
-        return best
-    }
-
     @SuppressLint("MissingPermission") // granted before the service is started
     private fun openCamera(enc: H264Encoder) {
         val mgr = ctx.getSystemService(CameraManager::class.java)
-        val id = pickBackCamera(mgr)
+        val id = backCameraId(mgr)
         val ranges = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         Log.i(TAG, "camera: AE fps ranges ${ranges?.joinToString()}")
         if (!hasFixedFpsRange(ranges?.map { it.lower to it.upper }, cfg.fps)) {
@@ -133,6 +136,7 @@ class CameraStreamer(
                                     }.build()
                                     s.setRepeatingRequest(req, null, camHandler)
                                     Log.i(TAG, "camera: capturing")
+                                    onCapturing(ssrc)
                                 } catch (e: Exception) {
                                     fail("camera: cannot start capture: $e")
                                 }
@@ -163,6 +167,44 @@ class CameraStreamer(
     }
 
     private companion object { const val TAG = "phonecam" }
+}
+
+/** The back camera with the largest pixel array (the main lens). */
+internal fun backCameraId(mgr: CameraManager): String {
+    val backs = mgr.cameraIdList.filter {
+            mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        }
+        val best = backs.maxByOrNull { id ->
+            val px = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            if (px == null) 0L else px.width.toLong() * px.height
+        } ?: throw IllegalStateException("no back camera")
+    Log.i("phonecam", "camera: back cameras ${backs.joinToString()}, using $best")
+    return best
+}
+
+/**
+ * The clock of the camera's frame timestamps (and so of the RTP timestamps):
+ * `pong.phone_us` must be read on it, and `started.clock` names it.
+ */
+class PhoneClock(val realtime: Boolean) {
+    /** `"realtime"` (elapsedRealtimeNanos, counts deep sleep) or `"monotonic"` (System.nanoTime). */
+    val name: String get() = clockName(realtime)
+
+    fun nowUs(): Long = if (realtime) SystemClock.elapsedRealtimeNanos() / 1000 else System.nanoTime() / 1000
+
+    companion object {
+        fun clockName(realtime: Boolean) = if (realtime) "realtime" else "monotonic"
+
+        /** From SENSOR_INFO_TIMESTAMP_SOURCE of the back camera; monotonic if it cannot be read. */
+        fun forBackCamera(ctx: Context): PhoneClock = try {
+            val mgr = ctx.getSystemService(CameraManager::class.java)
+            val src = mgr.getCameraCharacteristics(backCameraId(mgr)).get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            PhoneClock(src == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+        } catch (e: Exception) {
+            Log.w("phonecam", "clock: cannot read the camera timestamp source, assuming monotonic: $e")
+            PhoneClock(false)
+        }
+    }
 }
 
 /** True if the camera advertises the fixed AE target range [fps, fps]. */

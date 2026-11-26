@@ -124,14 +124,15 @@ cd android && ./gradlew installDebug
 
 On MIUI/HyperOS phones an "Install via USB" prompt appears on the phone: tap **Install**.
 
-Open **phonecam** on the phone, grant **Camera** and **Notifications** when asked, enter the PC's LAN IP address (e.g. from `ip -4 addr`), keep port 5004, pick 720p or 1080p and tap **Start**. Streaming runs as a foreground service; a notification shows while it is active.
+Open **phonecam** on the phone and grant **Camera** and **Notifications** when asked. The app enters ready mode: a foreground service listens for the PC on TCP port 5005 and advertises itself over mDNS (`_phonecam._tcp`); the camera stays closed until the paired PC asks for video. A notification shows the state: "Not paired", "Ready" or "Streaming to <PC>". Open the app once after every phone reboot (Android only lets a camera service start while the app is visible).
 
-Headless start/stop over adb:
+To pair, tap **Pair new PC** (pairing mode lasts 2 minutes), run `phonecam pair` on the PC and type the 6-digit code the phone shows. **Forget PC** removes the pairing.
+
+Headless ready mode over adb:
 
 ```bash
-adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity \
-    --es host <PC-IP> --ei port 5004 --ez autostart true   # add --ei height 1080 for 1080p
-adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez stop true
+adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez ready true
+adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez quit true
 ```
 
 ## Debugging the stream without the receiver
