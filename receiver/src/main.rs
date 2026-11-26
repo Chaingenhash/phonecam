@@ -2,6 +2,7 @@
 use std::io;
 use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use clap::Parser;
 use log::info;
 
 use phonecam_receiver::pipeline::{Pipeline, PipelineConfig};
-use phonecam_receiver::sink::LoopbackSink;
+use phonecam_receiver::sink::{watch_client_usage, LoopbackSink};
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
 /// About 0.5 s of a 1080p stream at 8 Mbit/s: enough to ride out a scheduling
@@ -40,6 +41,9 @@ struct Args {
     /// Address to bind.
     #[arg(long, default_value = "0.0.0.0")]
     bind: IpAddr,
+    /// Also log v4l2loopback client-usage events (a consumer started/stopped streaming).
+    #[arg(long)]
+    watch_usage: bool,
 }
 
 fn parse_dimension(s: &str) -> Result<u32, String> {
@@ -104,6 +108,25 @@ fn set_rcvbuf(sock: &UdpSocket, bytes: libc::c_int) -> io::Result<()> {
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+
+    if args.watch_usage {
+        // A second fd: event subscriptions are per open file. Detached thread;
+        // it dies with the process.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&args.device)
+        {
+            Ok(dev) => {
+                std::thread::spawn(move || {
+                    if let Err(e) = watch_client_usage(&dev) {
+                        log::warn!("--watch-usage stopped: {e:#}");
+                    }
+                });
+            }
+            Err(e) => log::warn!("--watch-usage: cannot open {}: {e}", args.device.display()),
+        }
+    }
 
     let sink = LoopbackSink::open(&args.device, args.width, args.height)?;
     let mut pipeline = Pipeline::new(

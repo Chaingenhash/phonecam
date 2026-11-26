@@ -92,6 +92,117 @@ const fn iowr(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
         | nr as libc::c_ulong
 }
 
+/// `_IOR(type, nr, size)` on x86_64.
+const fn ior(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+    const IOC_READ: libc::c_ulong = 2;
+    (IOC_READ << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((ty as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
+}
+
+/// `_IOW(type, nr, size)` on x86_64.
+const fn iow(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+    const IOC_WRITE: libc::c_ulong = 1;
+    (IOC_WRITE << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((ty as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
+}
+
+#[repr(C)]
+struct V4l2EventSubscription {
+    type_: u32,
+    id: u32,
+    flags: u32,
+    reserved: [u32; 5],
+}
+
+#[repr(C)]
+struct V4l2Event {
+    type_: u32,
+    /// The event union; for client-usage events the first `u32` is the count.
+    u: V4l2EventUnion,
+    pending: u32,
+    sequence: u32,
+    timestamp: libc::timespec,
+    id: u32,
+    reserved: [u32; 8],
+}
+
+#[repr(C, align(8))]
+struct V4l2EventUnion([u8; 64]);
+
+const _: () = assert!(size_of::<V4l2EventSubscription>() == 32);
+const _: () = assert!(size_of::<V4l2Event>() == 136);
+
+/// `V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1`, v4l2loopback 0.15.4.
+const V4L2_EVENT_PRI_CLIENT_USAGE: u32 = 0x10E0_0001;
+const VIDIOC_SUBSCRIBE_EVENT: libc::c_ulong = iow(b'V', 90, size_of::<V4l2EventSubscription>());
+const VIDIOC_DQEVENT: libc::c_ulong = ior(b'V', 89, size_of::<V4l2Event>());
+
+/// Reads the client count out of a client-usage event payload.
+fn usage_count(ev: &V4l2Event) -> u32 {
+    u32::from_ne_bytes([ev.u.0[0], ev.u.0[1], ev.u.0[2], ev.u.0[3]])
+}
+
+/// Blocks forever, logging v4l2loopback client-usage events (count 1 while a
+/// consumer is streaming, 0 otherwise). Returns only on error.
+pub fn watch_client_usage(dev: &File) -> anyhow::Result<()> {
+    let fd = dev.as_raw_fd();
+    let sub = V4l2EventSubscription {
+        type_: V4L2_EVENT_PRI_CLIENT_USAGE,
+        id: 0,
+        flags: 0,
+        reserved: [0; 5],
+    };
+    // SAFETY: valid fd; `sub` is a live repr(C) struct of the size the ioctl encodes.
+    if unsafe { libc::ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) } < 0 {
+        return Err(io::Error::last_os_error()).context("VIDIOC_SUBSCRIBE_EVENT failed");
+    }
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; 1000 ms timeout.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e).context("poll failed");
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+            anyhow::bail!(
+                "device fd failed while watching (revents={:#x})",
+                pfd.revents
+            );
+        }
+        if pfd.revents & libc::POLLPRI == 0 {
+            continue;
+        }
+        // SAFETY: V4l2Event is plain integers; all-zero is valid.
+        let mut ev: V4l2Event = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd; `ev` is a live repr(C) struct of the encoded size.
+        if unsafe { libc::ioctl(fd, VIDIOC_DQEVENT, &mut ev) } < 0 {
+            let e = io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                continue;
+            }
+            return Err(e).context("VIDIOC_DQEVENT failed");
+        }
+        if ev.type_ == V4L2_EVENT_PRI_CLIENT_USAGE {
+            log::info!("client usage: count={}", usage_count(&ev));
+        }
+    }
+}
+
 const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<V4l2Format>());
 const VIDIOC_S_PARM: libc::c_ulong = iowr(b'V', 22, size_of::<V4l2Streamparm>());
 
@@ -242,6 +353,16 @@ mod tests {
     fn ioctl_numbers_match_videodev2_h() {
         assert_eq!(VIDIOC_S_FMT, 0xC0D0_5605);
         assert_eq!(VIDIOC_S_PARM, 0xC0CC_5616);
+        assert_eq!(VIDIOC_SUBSCRIBE_EVENT, 0x4020_565A);
+        assert_eq!(VIDIOC_DQEVENT, 0x8088_5659);
+    }
+
+    #[test]
+    fn usage_count_reads_first_u32() {
+        // SAFETY: plain integers.
+        let mut ev: V4l2Event = unsafe { std::mem::zeroed() };
+        ev.u.0[0] = 1;
+        assert_eq!(usage_count(&ev), 1);
     }
 
     /// Fails with `Interrupted` a few times, then accepts whole writes.
