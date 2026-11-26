@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "description": "phonecam control-channel pairing and auth test vectors. Both the Rust receiver (receiver/src/control/crypto.rs) and the Android app must reproduce every 'expected' value byte for byte from the 'inputs'.",
+  "conventions": [
+    "'‖' is plain concatenation of raw bytes: no length prefixes, no separators.",
+    "Labels ('phonecam-v1 commit', 'phonecam-v1 pair', 'phonecam-v1 auth-pc', 'phonecam-v1 auth-phone') are their ASCII bytes, without a terminator.",
+    "All byte values in this file and on the wire are lowercase hex; every formula consumes the decoded raw bytes, never the hex text.",
+    "pc_pub = X25519(pc_priv, 9); phone_pub = X25519(phone_priv, 9); shared = X25519(pc_priv, phone_pub) = X25519(phone_priv, pc_pub) (RFC 7748, private keys used as-is; clamping is part of X25519).",
+    "commit = SHA-256('phonecam-v1 commit' ‖ pc_pub).",
+    "K = HKDF-SHA256(ikm = shared, salt = nonce, info = 'phonecam-v1 pair' ‖ pc_pub ‖ phone_pub), L = 64 bytes; secret = K[0..32], confirm_key = K[32..64]. The salt is the 32 raw bytes of hello.nonce.",
+    "code = u32_be(HMAC-SHA256(confirm_key, 'code')[0..4]) mod 1000000, as 6 decimal digits zero-padded. u32_be reads those 4 bytes big-endian (unsigned).",
+    "pc_confirm = HMAC-SHA256(confirm_key, 'pc-confirm'); phone_confirm = HMAC-SHA256(confirm_key, 'phone-confirm'). The messages are the ASCII bytes of the label.",
+    "mac_pc = HMAC-SHA256(secret, 'phonecam-v1 auth-pc' ‖ nonce ‖ pc_nonce); mac_phone = HMAC-SHA256(secret, 'phonecam-v1 auth-phone' ‖ pc_nonce ‖ nonce). nonce is the phone's hello.nonce, pc_nonce the PC's auth.pc_nonce.",
+    "MACs received from the peer are compared in constant time."
+  ],
+  "rfc7748": {
+    "source": "RFC 7748 section 6.1",
+    "alice_priv": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+    "alice_pub": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "bob_priv": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+    "bob_pub": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    "shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+  },
+  "pairing": {
+    "inputs": {
+      "pc_priv": "0101010101010101010101010101010101010101010101010101010101010101",
+      "phone_priv": "0202020202020202020202020202020202020202020202020202020202020202",
+      "nonce": "0303030303030303030303030303030303030303030303030303030303030303",
+      "pc_nonce": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    "expected": {
+      "pc_pub": "a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209",
+      "phone_pub": "ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59",
+      "shared": "2ed76ab549b1e73c031eb49c9448f0798aea81b698279a0c3dc3e49fbfc4b953",
+      "commit": "ff5b048c86a60c3ddf6c7d8021953fdb489a341b969785a5960bbb775d9fd028",
+      "secret": "e4364e07fe7ff0d1af7f71faf6dbc953969a5b2e6dd836092896864b59260852",
+      "confirm_key": "042af193049d4e9411bd9cd2df8df5a8ad30d853124168e996131cafbd34b582",
+      "code": "495044",
+      "pc_confirm": "b04535e6a4443d46bcaae1a36f224821312f4a372f5dd6202b6964a1e141c942",
+      "phone_confirm": "a18994d933ce47633b73258b6d0e11fff442265b0381a94b6077f103295e28e7",
+      "mac_pc": "30683dbe552dc028ca90b7d0b3ee3cb34e988c7e3813a00d320702fd916faaf9",
+      "mac_phone": "afabaa34f238e1181d84deb4710fadb5d61ffaa8994c2d115a29a3a142509d2f"
+    }
+  }
+}
