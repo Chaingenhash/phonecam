@@ -14,4 +14,5 @@ pub mod pipeline;
 pub mod rtp;
 pub mod sink;
 pub mod status;
+pub mod warp;
 pub mod yuv;
