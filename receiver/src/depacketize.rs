@@ -6,7 +6,8 @@
 use crate::rtp::RtpPacket;
 use std::collections::HashMap;
 
-const PAYLOAD_TYPE: u8 = 96;
+/// RTP payload type the sender uses for H.264.
+pub const PAYLOAD_TYPE: u8 = 96;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// Upper bound on packets buffered for one frame; beyond it the frame is junk.
 const MAX_FRAME_PACKETS: usize = 4096;
@@ -67,6 +68,12 @@ impl Depacketizer {
 
     pub fn stats(&self) -> DepacketizerStats {
         self.stats
+    }
+
+    /// Drops everything until the next self-contained IDR, e.g. after the
+    /// decoder rejected an access unit and its references can't be trusted.
+    pub fn require_idr(&mut self) {
+        self.need_idr = true;
     }
 
     fn reset(&mut self) {
@@ -164,18 +171,20 @@ impl Depacketizer {
         let frame = self.frame.take()?;
         self.last_done_ts = Some(ts);
         let first = marker_seq.wrapping_sub(frame.packets.len() as u16 - 1);
-        let prev_end = self.prev_end.replace(marker_seq);
+        let mut prev_end = self.prev_end.replace(marker_seq);
 
-        // Continuity with the previous frame: a hole means lost packets.
+        // Continuity with the previous frame: a hole means lost packets. The
+        // hole may be whole frames (the sender drops queued P frames, then
+        // sends a keyframe), so don't drop this frame outright: treat
+        // continuity as unknown and let a self-contained IDR resync below.
         if let Some(p) = prev_end {
             let gap = first.wrapping_sub(p.wrapping_add(1)) as i16;
             if gap != 0 {
                 if gap > 0 {
                     self.stats.lost += gap as u64;
                 }
-                self.stats.frames_dropped += 1;
                 self.need_idr = true;
-                return None;
+                prev_end = None;
             }
         }
         let Some((data, is_idr)) = reassemble(&frame) else {
@@ -560,6 +569,45 @@ mod tests {
         assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 5000, 1)).is_empty());
         let out = feed(&mut d, &packetize(&idr_au(), &mut seq, 6000, 1));
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn idr_after_whole_frame_gap_resyncs() {
+        // The phone's send queue drops whole P access units after their seqs
+        // were assigned, then sends a keyframe: that IDR must resync at once.
+        let (mut d, mut seq) = good_stream(); // IDR@1000
+        let _dropped = packetize(&nal(0x41, 3000), &mut seq, 2000, 1);
+        let _dropped = packetize(&nal(0x41, 3000), &mut seq, 3000, 1);
+        let mut out = feed(&mut d, &packetize(&idr_big(), &mut seq, 4000, 1));
+        out.extend(feed(
+            &mut d,
+            &packetize(&nal(0x41, 3000), &mut seq, 5000, 1),
+        ));
+        let ts: Vec<u32> = out.iter().map(|a| a.timestamp).collect();
+        assert_eq!(ts, vec![4000, 5000]);
+        assert!(out[0].is_idr);
+        assert!(d.stats().lost > 0);
+    }
+
+    #[test]
+    fn require_idr_drops_p_frames_until_idr() {
+        let (mut d, mut seq) = good_stream();
+        d.require_idr();
+        assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 2000, 1)).is_empty());
+        let out = feed(&mut d, &packetize(&idr_au(), &mut seq, 3000, 1));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 4000, 1)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn idr_without_sps_after_gap_is_dropped() {
+        let (mut d, mut seq) = good_stream();
+        let _dropped = packetize(&nal(0x41, 50), &mut seq, 2000, 1);
+        assert!(feed(&mut d, &packetize(&nal(0x65, 100), &mut seq, 3000, 1)).is_empty());
+        assert!(feed(&mut d, &packetize(&nal(0x41, 50), &mut seq, 4000, 1)).is_empty());
     }
 
     #[test]

@@ -67,6 +67,7 @@ fn main() -> anyhow::Result<()> {
             width: args.width as usize,
             height: args.height as usize,
             idle_after: Duration::from_millis(500),
+            stale_after: Duration::from_secs(3),
             placeholder_every: Duration::from_millis(200),
         },
         sink,

@@ -32,6 +32,7 @@ fn cfg(w: usize, h: usize) -> PipelineConfig {
         width: w,
         height: h,
         idle_after: Duration::from_millis(500),
+        stale_after: Duration::from_secs(3),
         placeholder_every: Duration::from_millis(200),
     }
 }
@@ -107,6 +108,57 @@ fn placeholder_resumes_after_stream_stops() {
     p.on_tick(ms(t0, 400)).unwrap();
     assert_eq!(p.stats().placeholders_written, 0);
     p.on_tick(ms(t0, 600)).unwrap();
+    assert_eq!(p.stats().placeholders_written, 1);
+}
+
+/// Streams 5 good frames, loses one packet of frame 5, then keeps sending the
+/// remaining frames at 30 fps, ticking after each. Returns the pipeline and
+/// the time of the last datagram.
+fn stream_with_loss(n: usize) -> (Pipeline<VecSink>, Instant) {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(cfg(320, 240), VecSink::default()).unwrap();
+    let mut last = t0;
+    for (i, frame) in datagrams(320, 240, n).iter().enumerate() {
+        let now = ms(t0, i as u64 * 33);
+        for (j, d) in frame.iter().enumerate() {
+            if i == 5 && j == 0 {
+                continue;
+            }
+            p.on_datagram(d, now).unwrap();
+        }
+        p.on_tick(now + Duration::from_millis(10)).unwrap();
+        p.on_tick(now + Duration::from_millis(20)).unwrap();
+        last = now;
+    }
+    (p, last)
+}
+
+#[test]
+fn loss_holds_last_frame() {
+    // 5 good frames, then ~830 ms of P-frames that can't be decoded.
+    let (p, _) = stream_with_loss(30);
+    assert_eq!(p.stats().frames_written, 5, "loss should stall decoding");
+    assert_eq!(p.stats().placeholders_written, 0);
+    assert_eq!(p.sink().0.len(), 5);
+}
+
+#[test]
+fn stale_stream_writes_placeholder() {
+    // RTP keeps arriving but nothing decodes for over stale_after (3 s).
+    let (p, _) = stream_with_loss(110);
+    assert_eq!(p.stats().frames_written, 5, "loss should stall decoding");
+    assert!(p.stats().placeholders_written > 0);
+    let ph = placeholder_yuyv(320, 240);
+    assert_eq!(*p.sink().0.last().unwrap(), ph);
+}
+
+#[test]
+fn placeholder_after_rtp_stops_following_loss() {
+    let (mut p, last) = stream_with_loss(10);
+    assert_eq!(p.stats().placeholders_written, 0);
+    p.on_tick(last + Duration::from_millis(400)).unwrap();
+    assert_eq!(p.stats().placeholders_written, 0);
+    p.on_tick(last + Duration::from_millis(600)).unwrap();
     assert_eq!(p.stats().placeholders_written, 1);
 }
 

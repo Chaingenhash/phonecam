@@ -1,13 +1,16 @@
 //! Wires RTP parsing, depacketizing, decoding and the sink together, and
 //! keeps the device fed with a placeholder while no stream is arriving.
 //!
+//! During ordinary loss recovery (RTP still arriving, waiting for the next
+//! IDR) nothing is written, so consumers keep showing the last good frame.
+//!
 //! All timing comes from the `now` arguments so behaviour is deterministic.
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 
 use crate::decode::Decoder;
-use crate::depacketize::{Depacketizer, DepacketizerStats};
+use crate::depacketize::{Depacketizer, DepacketizerStats, PAYLOAD_TYPE};
 use crate::rtp::RtpPacket;
 use crate::sink::FrameSink;
 use crate::yuv::placeholder_yuyv;
@@ -18,8 +21,11 @@ const LOG_INTERVAL: Duration = Duration::from_secs(1);
 pub struct PipelineConfig {
     pub width: usize,
     pub height: usize,
-    /// No decoded frame for this long means the stream is idle.
+    /// No valid RTP datagram for this long means the stream is idle.
     pub idle_after: Duration,
+    /// No decoded frame written for this long means the stream is idle even
+    /// though RTP is still arriving (e.g. it never decodes).
+    pub stale_after: Duration,
     /// Placeholder cadence while idle.
     pub placeholder_every: Duration,
 }
@@ -42,6 +48,7 @@ pub struct Pipeline<S: FrameSink> {
     out: Vec<u8>,
     placeholder: Vec<u8>,
     last_frame: Option<Instant>,
+    last_rtp: Option<Instant>,
     last_placeholder: Option<Instant>,
     last_error_log: Option<Instant>,
     stats: PipelineStats,
@@ -58,6 +65,7 @@ impl<S: FrameSink> Pipeline<S> {
             depacketizer: Depacketizer::new(),
             decoder: Decoder::new()?,
             last_frame: None,
+            last_rtp: None,
             last_placeholder: None,
             last_error_log: None,
             stats: PipelineStats::default(),
@@ -74,6 +82,9 @@ impl<S: FrameSink> Pipeline<S> {
                 return Ok(());
             }
         };
+        if pkt.payload_type == PAYLOAD_TYPE {
+            self.last_rtp = Some(now);
+        }
         let Some(au) = self.depacketizer.push(&pkt) else {
             return Ok(());
         };
@@ -89,6 +100,8 @@ impl<S: FrameSink> Pipeline<S> {
             Ok(false) => {}
             Err(e) => {
                 self.stats.decode_errors += 1;
+                // Later P frames would decode against broken references.
+                self.depacketizer.require_idr();
                 let due = self
                     .last_error_log
                     .is_none_or(|t| now.saturating_duration_since(t) >= LOG_INTERVAL);
@@ -101,17 +114,21 @@ impl<S: FrameSink> Pipeline<S> {
         Ok(())
     }
 
-    /// Writes a placeholder if nothing has been streamed recently.
+    /// Writes a placeholder if the stream is idle: no valid RTP for
+    /// `idle_after`, or no decoded frame written for `stale_after`. Otherwise
+    /// writes nothing, so the device keeps the last good frame.
     pub fn on_tick(&mut self, now: Instant) -> anyhow::Result<()> {
-        let streaming = self
-            .last_frame
-            .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.idle_after);
+        let recent = |t: Option<Instant>, limit: Duration| {
+            t.is_some_and(|t| now.saturating_duration_since(t) < limit)
+        };
+        let streaming = recent(self.last_rtp, self.cfg.idle_after)
+            && recent(self.last_frame, self.cfg.stale_after);
         if streaming {
             return Ok(());
         }
-        let due = self.last_placeholder.is_none_or(|t| {
-            now.saturating_duration_since(t) >= self.cfg.placeholder_every
-        });
+        let due = self
+            .last_placeholder
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.cfg.placeholder_every);
         if due {
             self.sink.write_frame(&self.placeholder)?;
             self.stats.placeholders_written += 1;
