@@ -1220,10 +1220,55 @@ fn level_status_shows_pipeline_roll_and_zoom() {
     let l = status(&c).level.unwrap();
     assert_eq!((l.state.as_str(), l.roll_deg, l.zoom), ("on", 12.0, 1.18));
 
-    // The pipeline is not levelling (orientation lapsed): neutral values.
+    // The phone announced orientation but its frames stopped carrying it.
     c.handle(video_level("no_orientation", 0.0, 1.0), t0 + s(3));
     let l = status(&c).level.unwrap();
-    assert_eq!((l.roll_deg, l.zoom), (0.0, 1.0));
+    assert_eq!(
+        (l.state.as_str(), l.roll_deg, l.zoom),
+        ("no_orientation", 0.0, 1.0)
+    );
+
+    // A new stream: the previous one's report does not leak into it.
+    c.handle(video_level("on", 12.0, 1.18), t0 + s(4));
+    c.handle(started_with(2, Some(camera_info(true))), t0 + s(5));
+    let l = status(&c).level.unwrap();
+    assert_eq!((l.state.as_str(), l.roll_deg, l.zoom), ("on", 0.0, 1.0));
+    c.handle(video_level("no_orientation", 0.0, 1.0), t0 + s(5));
+    c.handle(started_with(3, Some(camera_info(true))), t0 + s(6));
+    assert_eq!(status(&c).level.unwrap().state, "on");
+}
+
+#[test]
+fn session_loss_clears_level() {
+    let levels = |acts: &[Action]| {
+        acts.iter()
+            .filter(|a| matches!(a, Action::Level(_)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let streaming = || {
+        let (mut c, t0) = core_with(level_cfg(true));
+        c.handle(DaemonInput::Usage(1), t0 + s(1));
+        c.handle(started_with(1, Some(camera_info(true))), t0 + s(1));
+        c.handle(video_level("on", 12.0, 1.18), t0 + s(2));
+        (c, t0)
+    };
+    let ends = [
+        session(SessionEvent::Closed("eof".into())),
+        session(SessionEvent::Stopped {
+            reason: "requested".into(),
+        }),
+        session(SessionEvent::PhoneError("boom".into())),
+    ];
+    for end in ends {
+        let (mut c, t0) = streaming();
+        let acts = c.handle(end, t0 + s(3));
+        assert_eq!(levels(&acts), vec![Action::Level(None)], "{acts:?}");
+        let l = status(&c).level.unwrap();
+        assert_eq!((l.roll_deg, l.zoom), (0.0, 1.0));
+        // Only once.
+        assert!(levels(&c.tick(t0 + s(4))).is_empty());
+    }
 }
 
 #[test]

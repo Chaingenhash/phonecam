@@ -49,7 +49,7 @@ use crate::control::proto::{CameraInfo, CameraSettings, Msg};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
-use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats, LEVEL_ON};
+use crate::pipeline::{Pipeline, PipelineConfig, PipelineStats, LEVEL_NO_ORIENTATION, LEVEL_ON};
 use crate::sink::{watch_client_usage, FrameSink, LoopbackSink};
 use crate::status::{self, StatusReply, StatusRequest, StatusServer, StatusSnapshot};
 
@@ -215,6 +215,11 @@ pub struct DaemonCore {
     start_sent_this_session: bool,
     /// Camera info from the phone's latest `started`.
     camera_info: Option<CameraInfo>,
+    /// The last `Action::Level` carried a camera (the pipeline is levelling).
+    level_sent: bool,
+    /// The pipeline's (state, roll, zoom) from the latest video report of
+    /// the current stream; cleared when a stream starts or ends.
+    video_level: Option<(&'static str, f32, f32)>,
     /// While `camera_blocked` and a consumer watches: when to ask again
     /// (the user may have opened the app on the phone meanwhile).
     blocked_retry_at: Option<Instant>,
@@ -270,6 +275,8 @@ impl DaemonCore {
             camera_blocked: false,
             start_sent_this_session: false,
             camera_info: None,
+            level_sent: false,
+            video_level: None,
             blocked_retry_at: None,
             banner_sent: None,
             latency_warned: None,
@@ -349,7 +356,7 @@ impl DaemonCore {
     fn unpair_and_reset(&mut self, pairing: Option<Pairing>, acts: &mut Vec<Action>) {
         if self.conn != Conn::Idle {
             acts.push(Action::CloseSession);
-            self.session_lost();
+            self.session_lost(acts);
         }
         self.conn = Conn::Idle;
         self.failures = 0;
@@ -415,7 +422,7 @@ impl DaemonCore {
                 self.set_allowed(Some(addr.ip()), acts);
             }
             SessionEvent::AuthRejected => {
-                self.session_lost();
+                self.session_lost(acts);
                 self.conn = Conn::Idle;
                 self.rejected = true;
                 self.next_attempt = Some(now + BACKOFF[BACKOFF.len() - 1]);
@@ -424,7 +431,7 @@ impl DaemonCore {
             }
             SessionEvent::Closed(_) => {
                 if let Conn::Connected(_) = self.conn {
-                    self.session_lost();
+                    self.session_lost(acts);
                     self.conn = Conn::Idle;
                     self.failures = 1;
                     self.next_attempt = Some(now + backoff(1));
@@ -436,7 +443,10 @@ impl DaemonCore {
             SessionEvent::Started { camera, .. } => {
                 if let Conn::Connected(_) = self.conn {
                     self.camera_info = camera;
-                    acts.push(Action::Level(camera.filter(|_| self.cfg.level.enabled)));
+                    let level = camera.filter(|_| self.cfg.level.enabled);
+                    self.level_sent = level.is_some();
+                    self.video_level = None;
+                    acts.push(Action::Level(level));
                     self.od.on_phone_started();
                     self.od.arm_idle_stop(now);
                     self.streaming = true;
@@ -457,11 +467,13 @@ impl DaemonCore {
                 self.od.on_phone_stopped(requested);
                 self.streaming = false;
                 self.phone_error |= !requested;
+                self.stream_ended(acts);
             }
             SessionEvent::PhoneError(msg) => {
                 self.od.on_phone_stopped(false);
                 self.streaming = false;
                 self.phone_error = true;
+                self.stream_ended(acts);
                 self.camera_blocked = msg.starts_with(CAMERA_BLOCKED_PREFIX);
                 self.blocked_retry_at = self.camera_blocked.then(|| now + CAMERA_BLOCKED_RETRY);
             }
@@ -486,11 +498,22 @@ impl DaemonCore {
         }
     }
 
-    fn session_lost(&mut self) {
+    fn session_lost(&mut self, acts: &mut Vec<Action>) {
         self.od.on_session(false);
         self.streaming = false;
         self.phone_stats = None;
         self.camera_info = None;
+        self.stream_ended(acts);
+    }
+
+    /// The stream ended: the pipeline drops its levelling (and history) so
+    /// the next stream starts clean, and its report no longer applies.
+    fn stream_ended(&mut self, acts: &mut Vec<Action>) {
+        if self.level_sent {
+            self.level_sent = false;
+            acts.push(Action::Level(None));
+        }
+        self.video_level = None;
     }
 
     fn on_frame(&mut self, pc_us: i64, rtp_ts: u32) {
@@ -533,6 +556,8 @@ impl DaemonCore {
             0.0
         };
         self.video = Some(r);
+        let s = r.stats;
+        self.video_level = Some((s.level_state, s.roll_deg, s.zoom));
     }
 
     fn set_allowed(&mut self, ip: Option<IpAddr>, acts: &mut Vec<Action>) {
@@ -636,22 +661,18 @@ impl DaemonCore {
         }
     }
 
-    /// `"off"`, `"no_orientation"` or `"on"`. Roll and zoom are the video
-    /// pipeline's, from its latest report (every [`STATS_EVERY`]), while it
-    /// is levelling; otherwise 0 and 1.
+    /// `"off"`, `"no_orientation"` or `"on"`. The phone's camera info gives
+    /// the state; the pipeline's latest report for this stream (every
+    /// [`STATS_EVERY`]) downgrades it when frames stopped carrying
+    /// orientation, and gives roll and zoom while levelling (else 0 and 1).
     fn level_status(&self) -> status::LevelStatus {
-        let state = if !self.cfg.level.enabled {
-            "off"
-        } else if self.camera_info.is_some_and(|c| c.orientation) {
-            "on"
-        } else {
-            "no_orientation"
-        };
-        let (roll_deg, zoom) = match self.video {
-            Some(v) if state == "on" && v.stats.level_state == LEVEL_ON => {
-                (v.stats.roll_deg, v.stats.zoom)
-            }
-            _ => (0.0, 1.0),
+        let announced = self.camera_info.is_some_and(|c| c.orientation);
+        let (state, roll_deg, zoom) = match self.video_level {
+            _ if !self.cfg.level.enabled => ("off", 0.0, 1.0),
+            _ if !announced => (LEVEL_NO_ORIENTATION, 0.0, 1.0),
+            Some((LEVEL_NO_ORIENTATION, ..)) => (LEVEL_NO_ORIENTATION, 0.0, 1.0),
+            Some((LEVEL_ON, roll, zoom)) => (LEVEL_ON, roll, zoom),
+            _ => (LEVEL_ON, 0.0, 1.0),
         };
         status::LevelStatus {
             state: state.into(),
