@@ -7,6 +7,7 @@ pub mod decode;
 pub mod depacketize;
 pub mod discovery;
 pub mod latency;
+pub mod level;
 pub mod ondemand;
 pub mod packetize;
 pub mod pipeline;
