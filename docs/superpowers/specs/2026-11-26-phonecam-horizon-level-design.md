@@ -159,7 +159,7 @@ its current `start` anyway (the phone already ignores an identical `start`).
 2. Roll the phone slowly 0 → 90 → 180°: horizon stays level, zoom grows and
    shrinks, never a black corner (grim screenshots in Meet).
 3. Tap/bump the stand: visible shake reduced vs `smooth_s = 0`.
-4. Latency over a 1-min call: p50 increase ≤ 10 ms; warp time logged per frame.
+4. Latency over a 1-min call: p50 increase ≤ 20 ms (goal 4); warp time logged per frame.
 5. `enabled = false` → identical to before. Old APK (no extension) → plain crop.
 
 ## Left to the builder

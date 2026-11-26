@@ -96,9 +96,9 @@ const MAX_CAPTURE: u32 = 4096;
 const MAX_SMOOTH_S: f32 = 5.0;
 
 /// `[level]` over its defaults. Capture sizes are only derived and checked
-/// when levelling is on; unset ones follow the output size (4:3, at least
-/// 1440x1080), explicit ones must be even, at least the output size and at
-/// most 4096.
+/// when levelling is on; unset ones are 1440x1080 whatever the output (the
+/// warp upscales), explicit ones must be even, at least the output size and
+/// at most 4096.
 fn level_settings(l: LevelConfig, width: u32, height: u32) -> anyhow::Result<LevelSettings> {
     let d = LevelSettings::default();
     let enabled = l.enabled.unwrap_or(d.enabled);
@@ -116,26 +116,19 @@ fn level_settings(l: LevelConfig, width: u32, height: u32) -> anyhow::Result<Lev
             capture_height: l.capture_height.unwrap_or(d.capture_height),
         });
     }
-    let even_up = |v: u32| v + v % 2;
-    // 4:3 and at least the default capture; the width leads so a wide output
-    // still gets vertical room to rotate in.
-    let derived_w = d.capture_width.max(width).min(MAX_CAPTURE);
-    let derived_h = d
-        .capture_height
-        .max(height)
-        .max(even_up(derived_w * 3 / 4))
-        .min(MAX_CAPTURE);
+    // Unset sizes default to 1440x1080 whatever the output: it is the largest
+    // 4:3 the phone's H.264 level 4 takes, and the warp upscales it.
     let s = LevelSettings {
         enabled,
         smooth_s,
-        capture_width: l.capture_width.unwrap_or(derived_w),
-        capture_height: l.capture_height.unwrap_or(derived_h),
+        capture_width: l.capture_width.unwrap_or(d.capture_width),
+        capture_height: l.capture_height.unwrap_or(d.capture_height),
     };
-    for (key, v, out) in [
-        ("capture_width", s.capture_width, width),
-        ("capture_height", s.capture_height, height),
+    for (key, set, v, out) in [
+        ("capture_width", l.capture_width, s.capture_width, width),
+        ("capture_height", l.capture_height, s.capture_height, height),
     ] {
-        if v % 2 != 0 || v > MAX_CAPTURE || v < out {
+        if set.is_some() && (v % 2 != 0 || v > MAX_CAPTURE || v < out) {
             anyhow::bail!(
                 "config level.{key}: must be even, at least the output size ({out}) and at most {MAX_CAPTURE}, got {v}"
             );
@@ -471,7 +464,7 @@ mod tests {
         let c = daemon_config(&a, &Config::default(), Path::new("/p.json")).unwrap();
         assert_eq!(
             (c.level.capture_width, c.level.capture_height),
-            (1920, 1440)
+            (1440, 1080)
         );
     }
 

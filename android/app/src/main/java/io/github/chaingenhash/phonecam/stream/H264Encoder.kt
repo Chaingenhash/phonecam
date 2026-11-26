@@ -140,10 +140,7 @@ class H264Encoder(
         return chosen
     }
 
-    /** Smallest common level covering the stream at 30 fps: 3.1 up to 720p, 4 up to 1080p. */
-    private fun levelFor(cfg: StreamConfig): Int =
-        if (cfg.width * cfg.height <= 1280 * 720) MediaCodecInfo.CodecProfileLevel.AVCLevel31
-        else MediaCodecInfo.CodecProfileLevel.AVCLevel4
+    private fun levelFor(cfg: StreamConfig): Int = avcLevelFor(cfg.width, cfg.height, cfg.fps)
 
     private fun pickCodec(): MediaCodecInfo {
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
@@ -182,5 +179,21 @@ internal object KeyframeHeaders {
         val out = java.io.ByteArrayOutputStream()
         for (n in nals) { out.write(START); out.write(n) }
         return out.toByteArray()
+    }
+}
+
+/**
+ * Smallest AVC level whose macroblock limits (per frame and per second) cover
+ * the stream: 3.1, 4, 4.2, 5.0, else 5.1. Pure; unit-tested.
+ */
+internal fun avcLevelFor(width: Int, height: Int, fps: Int): Int {
+    val mb = ((width + 15) / 16) * ((height + 15) / 16)
+    val mbPerSecond = mb.toLong() * fps
+    return when {
+        mb <= 3600 && mbPerSecond <= 108_000 -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        mb <= 8192 && mbPerSecond <= 245_760 -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
+        mb <= 8704 && mbPerSecond <= 522_240 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+        mb <= 22080 && mbPerSecond <= 589_824 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+        else -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
     }
 }

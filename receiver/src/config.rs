@@ -16,7 +16,7 @@
 //! [level]               # horizon lock; each key optional
 //! enabled = true
 //! smooth_s = 1.0        # 0..=5 seconds of roll smoothing
-//! capture_width = 1440  # even, >= width, <= 4096
+//! capture_width = 1440  # even, <= 4096; unset = 1440x1080 whatever the output
 //! capture_height = 1080
 //! ```
 

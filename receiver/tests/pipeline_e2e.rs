@@ -351,6 +351,23 @@ fn levelled_frames_written_at_output_size() {
 }
 
 #[test]
+fn capture_smaller_than_output_is_upscaled_by_the_warp() {
+    // The default capture (1440x1080) is below a 1920x1080 output.
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(level_cfg(1920, 1080), VecSink::default()).unwrap();
+    p.set_level(Some(camera()), 0.25);
+    let frames = level_datagrams(1440, 1080, 4, |i| i as u32 * TICK, |_| true);
+    for (i, f) in frames.iter().enumerate() {
+        feed(&mut p, f, ms(t0, i as u64 * 33));
+    }
+    let st = p.stats();
+    assert_eq!(st.decode_errors, 0);
+    assert_eq!(st.frames_written, 4);
+    assert!(p.sink().0.iter().all(|f| f.len() == 1920 * 1080 * 2));
+    assert_eq!(st.level_state, "on");
+}
+
+#[test]
 fn no_orientation_falls_back_to_centre_crop() {
     let t0 = Instant::now();
     let mut p = Pipeline::new(level_cfg(1280, 720), VecSink::default()).unwrap();

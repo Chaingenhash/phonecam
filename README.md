@@ -102,11 +102,11 @@ sharpness = 4           # 0..6, Qualcomm phones only (ignored elsewhere) [4]
 [level]                 # horizon lock: keeps the picture level when the phone tilts
 enabled = true          # false = today's plain stream, no orientation asked of the phone
 smooth_s = 1.0          # roll smoothing in seconds, 0..5
-capture_width = 1440    # the phone captures this larger size and the daemon crops
-capture_height = 1080   # the output to `width` x `height`; even, >= output, <= 4096
+capture_width = 1440    # the phone captures this size; the daemon crops/upscales it to
+capture_height = 1080   # `width` x `height`. Unset = 1440x1080. Set explicitly: even, >= output, <= 4096
 ```
 
-The horizon lock needs a phone that reports its orientation; `phonecam status` shows `level:` as `on`, `off` or `no orientation from phone`. Levelling crops into a larger capture, which costs a little latency. If that matters, set `capture_width = 1280` and `capture_height = 960`: a smaller capture, lower latency, less room to rotate before the picture zooms in.
+The horizon lock needs a phone that reports its orientation; `phonecam status` shows `level:` as `on`, `off` or `no orientation from phone`. Levelling works from a 1440x1080 capture (the largest 4:3 an H.264 level 4 encoder takes; a bigger output is upscaled), which costs a little latency. If that matters, set `capture_width = 1280` and `capture_height = 960`: a smaller capture, lower latency, less room to rotate before the picture zooms in.
 
 The phone skips any camera setting its camera does not support. Unknown keys or sections anywhere in the file stop the daemon with an error, so typos don't go unnoticed.
 
