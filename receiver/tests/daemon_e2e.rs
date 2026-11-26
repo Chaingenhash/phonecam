@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use fake_phone::FakePhone;
+use phonecam::card::Banner;
 use phonecam::control::client::SessionEvent;
 use phonecam::control::crypto::Key32;
 use phonecam::control::pairing::Pairing;
@@ -18,7 +19,6 @@ use phonecam::discovery::PhoneEndpoint;
 use phonecam::packetize::packetize;
 use phonecam::sink::FrameSink;
 use phonecam::status::{StatusReply, StatusRequest, StatusSnapshot};
-use phonecam::yuv::placeholder_yuyv;
 
 const PHONE_ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
@@ -169,7 +169,11 @@ fn usage_triggers_start_and_grace_stop() {
 fn start_at_startup_when_consumer_already_active() {
     // SEND_INITIAL delivers the current count before the phone is connected.
     let (mut c, t0) = core(Some(pairing()));
-    assert!(c.handle(DaemonInput::Usage(1), t0).is_empty());
+    let acts = c.handle(DaemonInput::Usage(1), t0);
+    assert!(
+        acts.iter().all(|a| matches!(a, Action::Banner(_))),
+        "{acts:?}"
+    );
     c.handle(
         DaemonInput::Endpoint(endpoint(PHONE_ID, "10.0.0.2:5005")),
         t0,
@@ -708,15 +712,39 @@ fn unreadable_pairing_runs_unpaired() {
 
 // --- I/O: the real threads against a fake phone, with an in-memory sink. ---
 
+/// Counts decoded frames: everything but the placeholder cards.
 struct CountingSink {
-    placeholder: Vec<u8>,
+    cards: Vec<Vec<u8>>,
     frames: Arc<AtomicUsize>,
+    /// Messages shown on placeholders, in order (repeats collapsed).
+    banners: Arc<std::sync::Mutex<Vec<Banner>>>,
+}
+
+impl CountingSink {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            cards: Banner::ALL
+                .iter()
+                .map(|b| phonecam::card::card_yuyv(w, h, b.text()))
+                .collect(),
+            frames: Arc::default(),
+            banners: Arc::default(),
+        }
+    }
 }
 
 impl FrameSink for CountingSink {
     fn write_frame(&mut self, yuyv: &[u8]) -> io::Result<()> {
-        if yuyv != self.placeholder.as_slice() {
-            self.frames.fetch_add(1, Ordering::SeqCst);
+        match self.cards.iter().position(|c| c == yuyv) {
+            Some(i) => {
+                let mut b = self.banners.lock().unwrap();
+                if b.last() != Some(&Banner::ALL[i]) {
+                    b.push(Banner::ALL[i]);
+                }
+            }
+            None => {
+                self.frames.fetch_add(1, Ordering::SeqCst);
+            }
         }
         Ok(())
     }
@@ -766,13 +794,13 @@ fn daemon_threads_drive_a_fake_phone() {
         bind: "127.0.0.1".parse().unwrap(),
         ..cfg()
     };
-    let frames = Arc::new(AtomicUsize::new(0));
-    let sink = CountingSink {
-        placeholder: placeholder_yuyv(w as usize, h as usize),
-        frames: frames.clone(),
-    };
+    let sink = CountingSink::new(w as usize, h as usize);
+    let (frames, banners) = (sink.frames.clone(), sink.banners.clone());
     let d = daemon::spawn(cf, Some(pairing()), sink).unwrap();
     assert!(wait_until(s(5), || d.status().connection == "connected"));
+    // Connected, nobody watching: the placeholder says no signal.
+    assert!(wait_until(s(2), || banners.lock().unwrap().last()
+        == Some(&Banner::NoSignal)));
     assert!(phone
         .received()
         .iter()
@@ -800,6 +828,11 @@ fn daemon_threads_drive_a_fake_phone() {
 
     // Control connection drops mid-call: reconnect, re-auth, start again.
     phone.drop_connection();
+    assert!(
+        wait_until(s(3), || banners.lock().unwrap().contains(&Banner::Lost)),
+        "{:?}",
+        banners.lock().unwrap()
+    );
     assert!(wait_until(s(6), || phone.connections() >= 2
         && d.status().connection == "connected"));
     assert!(wait_until(s(3), || phone
@@ -846,4 +879,110 @@ fn a_dead_usage_watcher_shows_in_status() {
     assert!(!status(&c).usage_watch_lost);
     c.handle(DaemonInput::UsageWatchLost("ENODEV".into()), t0 + s(1));
     assert!(status(&c).usage_watch_lost);
+}
+
+fn banners(a: &[Action]) -> Vec<Banner> {
+    a.iter()
+        .filter_map(|a| match a {
+            Action::Banner(b) => Some(*b),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn banner_unpaired_and_announced_once() {
+    let (mut c, t0) = core(None);
+    assert_eq!(c.banner(), Banner::Unpaired);
+    assert_eq!(banners(&c.tick(t0)), vec![Banner::Unpaired]);
+    assert!(banners(&c.tick(t0 + s(1))).is_empty(), "only on change");
+    let acts = c.set_pairing(Some(pairing()), t0 + s(2));
+    assert_eq!(banners(&acts), vec![Banner::Connecting], "searching");
+}
+
+#[test]
+fn banner_follows_the_stream() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    assert_eq!(c.banner(), Banner::NoSignal, "connected, nobody watching");
+    let acts = c.handle(DaemonInput::Usage(1), t0);
+    assert_eq!(sends(&acts), vec![start_msg()]);
+    assert_eq!(banners(&acts), vec![Banner::Starting]);
+    // Frames cover the card from now on; if they stall it says no signal.
+    assert_eq!(banners(&c.handle(started(1), t0)), vec![Banner::NoSignal]);
+
+    let acts = c.handle(session(SessionEvent::Closed("timeout".into())), t0 + s(5));
+    assert_eq!(banners(&acts), vec![Banner::Lost]);
+    c.tick(t0 + s(6)); // reconnect attempt
+    assert_eq!(c.banner(), Banner::Lost, "still reconnecting");
+    let acts = c.handle(session(SessionEvent::Authenticated), t0 + s(7));
+    assert_eq!(banners(&acts), vec![Banner::Starting]);
+    c.handle(started(1), t0 + s(7));
+    assert_eq!(c.banner(), Banner::NoSignal);
+
+    // The consumer leaves; a lost session is now just "connecting".
+    c.handle(DaemonInput::Usage(0), t0 + s(8));
+    c.handle(session(SessionEvent::Closed("eof".into())), t0 + s(9));
+    assert_eq!(c.banner(), Banner::Connecting);
+}
+
+#[test]
+fn banner_connecting_before_any_stream() {
+    let (mut c, t0) = core(Some(pairing()));
+    c.handle(DaemonInput::Usage(1), t0);
+    assert_eq!(c.banner(), Banner::Connecting, "searching");
+    c.handle(
+        DaemonInput::Endpoint(endpoint(PHONE_ID, "10.0.0.2:5005")),
+        t0,
+    );
+    assert_eq!(c.banner(), Banner::Connecting, "connecting");
+    c.handle(DaemonInput::ConnectFailed("refused".into()), t0);
+    assert_eq!(c.banner(), Banner::Connecting, "never streamed: not lost");
+}
+
+#[test]
+fn banner_rejected() {
+    let (mut c, t0) = core(Some(pairing()));
+    c.handle(
+        DaemonInput::Endpoint(endpoint(PHONE_ID, "10.0.0.2:5005")),
+        t0,
+    );
+    let acts = c.handle(session(SessionEvent::AuthRejected), t0);
+    assert_eq!(banners(&acts), vec![Banner::Rejected]);
+    c.tick(t0 + s(10)); // retries, still rejected
+    assert_eq!(c.banner(), Banner::Rejected);
+}
+
+#[test]
+fn banner_phone_error_until_started_again() {
+    for stop in [
+        SessionEvent::PhoneError("camera gone".into()),
+        SessionEvent::Stopped {
+            reason: "error".into(),
+        },
+        SessionEvent::Stopped {
+            reason: "thermal".into(),
+        },
+    ] {
+        let (mut c, t0) = connected("10.0.0.2:5005");
+        c.handle(DaemonInput::Usage(1), t0);
+        c.handle(started(1), t0);
+        let acts = c.handle(session(stop), t0);
+        assert_eq!(banners(&acts), vec![Banner::PhoneError]);
+        assert_eq!(c.banner(), Banner::PhoneError);
+        // A manual start asks again.
+        let (tx, _rx) = mpsc::channel();
+        let acts = c.handle(DaemonInput::Status(StatusRequest::Start, tx), t0 + s(1));
+        assert_eq!(sends(&acts), vec![start_msg()]);
+        assert_eq!(c.banner(), Banner::Starting);
+    }
+    // A requested stop is not an error.
+    let (mut c, t0) = connected("10.0.0.2:5005");
+    c.handle(started(1), t0);
+    c.handle(
+        session(SessionEvent::Stopped {
+            reason: "requested".into(),
+        }),
+        t0,
+    );
+    assert_eq!(c.banner(), Banner::NoSignal);
 }

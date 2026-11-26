@@ -267,8 +267,8 @@ paired. `phonecam forget` → daemon drops the session and deletes
 | PC→ | `{"t":"start","width":1280,"height":720,"fps":30,"bitrate":4000000,"udp_port":5004}` | open camera, stream RTP to this connection's peer IP |
 | PC→ | `{"t":"stop"}` | close camera, back to ready |
 | PC→ | `{"t":"ping","pc_us":…}` | every 1 s |
-| →PC | `{"t":"pong","pc_us":…,"phone_us":…}` | `phone_us` in the camera timestamp clock domain |
-| →PC | `{"t":"started","ssrc":…,"clock":"realtime"\|"monotonic"}` | camera running; also sent right after `auth_ok` if the camera is still running (≤ 10 s keep-alive window) |
+| →PC | `{"t":"pong","pc_us":…,"phone_us":…}` | `phone_us` in the clock domain of the encoder's timestamps (see *Clock domain* below) |
+| →PC | `{"t":"started","ssrc":…,"clock":"realtime"\|"monotonic"}` | first frame encoded; also sent right after `auth_ok` if the camera is still running (≤ 10 s keep-alive window) |
 | →PC | `{"t":"stopped","reason":"requested"\|"error"\|"thermal"}` | camera closed |
 | →PC | `{"t":"error","msg":…}` | encoder/camera failure (also implies stopped) |
 | →PC | `{"t":"stats","fps":…,"kbps":…,"dropped_aus":…,"battery_c":…}` | every 2 s while streaming |
@@ -296,6 +296,23 @@ phone sends `started{ssrc,clock}` at once; the daemon treats every `started` as
 "phone streaming" (new SSRC → RTP clock re-anchored). This closes the gap where
 the phone streams but a reconnected daemon thinks it is idle.
 
+**Clock domain (as implemented).** `SENSOR_INFO_TIMESTAMP_SOURCE` is not
+trustworthy: on the test phone it says REALTIME while the encoder's
+`presentationTimeUs` (→ RTP timestamps) is on monotonic (`System.nanoTime`),
+and the two differ by the phone's accumulated deep sleep (status showed
+≈ −2.2 h of "latency"). So the phone uses the sensor source only as the initial
+guess (pongs before the first frame use it), and on the first encoded frame of
+each stream compares its pts with `System.nanoTime()/1000` and
+`elapsedRealtimeNanos()/1000` read at that moment: the clock the pts is closest
+to wins, provided the pts is at most 300 ms ahead of it (otherwise the guess
+stays). That clock answers every later pong and is named in `started.clock`,
+which therefore goes out with the first encoded frame rather than when the
+capture session starts. The PC starts its clock-offset estimate over at every
+`started` (earlier pongs may be on the other clock), and as a last line of
+defence drops any latency sample below 0 or above 10 s (warning "latency sample
+out of range — clock domains disagree" at most once a minute), so `status`
+shows `-` rather than an absurd number.
+
 `start` while streaming with the same parameters is a no-op; with different
 parameters → restart (new SSRC). Unknown `"t"` values are ignored (forward
 compatibility for Plan 3's `keyframe`, `set_bitrate`). Keepalive: PC pings every
@@ -311,9 +328,27 @@ State: `consumer_active` (from usage events) × connection state.
   streaming → send `start`.
 - `count` 1→0: arm a **10 s** grace timer (config `grace_s`); on expiry → `stop`.
 - On (re)connect + auth: if `consumer_active` → `start` immediately.
-- While a consumer is active but the phone is not connected: Plan 1 placeholder
-  frames continue (placeholder text/look is builder's choice; ideally reads
-  "phone not connected"); the daemon keeps trying to connect.
+- While a consumer is active but the phone is not connected: placeholder
+  frames continue and the daemon keeps trying to connect.
+- **Placeholder (as implemented).** A procedurally drawn colour-bar test card
+  (75% bars in SMPTE order over the top two thirds, an 11-step grey ramp, a thin
+  row of the bars reversed; BT.601 limited range, bar edges on even x) with a
+  black band across the middle (≈ 12% of the frame height) carrying a status
+  line in white, from a built-in 5×7 bitmap font scaled so the capitals are
+  ≈ 55% of the band (smaller if the line would not fit). The core picks the
+  message from its state (pure, unit-tested) and sends it to the video thread
+  over the existing control→video channel; each message's card is rendered the
+  first time it is shown and then only written (no per-frame work):
+
+  | state | message |
+  |---|---|
+  | unpaired | `Phone camera not paired - run: phonecam pair` |
+  | rejected by the phone | `Phone rejected this PC - run: phonecam pair` |
+  | searching / connecting, nothing streamed for the current consumer | `Connecting to phone...` |
+  | session lost after streaming to the current consumer | `Phone connection lost - reconnecting...` |
+  | connected, consumer active, `start` sent, no `started` yet | `Starting phone camera...` |
+  | phone sent `error` or `stopped` (error/thermal), until the next `start`/`started` | `Phone camera error - see phonecam status` |
+  | otherwise (idle, or a stream that stalled) | `NO SIGNAL` |
 - The daemon always writes frames (placeholder when idle) so the device stays
   listed — unchanged from Plan 1.
 
@@ -438,5 +473,6 @@ type into the phone).
   `ondemand.rs`, `latency.rs`, `status.rs`, `pairing.rs`) and in the app.
 - Async runtime choice on the PC (threads vs tokio) — keep the video path
   (UDP→decode→write) on its own thread, unaffected by control I/O.
-- Placeholder appearance for "phone not connected".
+- Placeholder appearance for "phone not connected" (decided: see *Placeholder
+  (as implemented)* above).
 - Exact backoff numbers, log wording.

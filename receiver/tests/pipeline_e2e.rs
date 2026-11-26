@@ -3,6 +3,7 @@ mod testutil;
 use std::io;
 use std::time::{Duration, Instant};
 
+use phonecam::card::{card_yuyv, Banner};
 use phonecam::packetize::packetize;
 use phonecam::pipeline::{Pipeline, PipelineConfig};
 use phonecam::sink::FrameSink;
@@ -204,4 +205,48 @@ fn pipeline_reports_rtp_ts() {
         }
         assert_eq!(p.last_written_rtp_ts(), Some(i as u32 * 3000));
     }
+}
+
+#[test]
+fn banner_change_reaches_sink_at_once() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(cfg(320, 240), VecSink::default()).unwrap();
+    p.on_tick(t0).unwrap();
+    assert_eq!(p.sink().0[0], card_yuyv(320, 240, "NO SIGNAL"));
+    // A new message is written on the next tick, not after the cadence.
+    p.set_banner(Banner::Connecting);
+    p.on_tick(ms(t0, 10)).unwrap();
+    assert_eq!(p.sink().0.len(), 2);
+    assert_eq!(p.sink().0[1], card_yuyv(320, 240, "Connecting to phone..."));
+    // The same message again changes nothing; the cadence resumes.
+    p.set_banner(Banner::Connecting);
+    p.on_tick(ms(t0, 20)).unwrap();
+    assert_eq!(p.sink().0.len(), 2);
+    p.on_tick(ms(t0, 210)).unwrap();
+    assert_eq!(p.sink().0[2], p.sink().0[1]);
+    // Back to a message seen before (cached).
+    p.set_banner(Banner::NoSignal);
+    p.on_tick(ms(t0, 220)).unwrap();
+    assert_eq!(p.sink().0[3], p.sink().0[0]);
+    assert_eq!(p.banner(), Banner::NoSignal);
+}
+
+#[test]
+fn banner_change_while_streaming_is_not_written() {
+    let t0 = Instant::now();
+    let mut p = Pipeline::new(cfg(320, 240), VecSink::default()).unwrap();
+    for (i, frame) in datagrams(320, 240, 3).iter().enumerate() {
+        for d in frame {
+            p.on_datagram(d, ms(t0, i as u64 * 33)).unwrap();
+        }
+    }
+    p.set_banner(Banner::Lost);
+    p.on_tick(ms(t0, 100)).unwrap();
+    assert_eq!(p.stats().placeholders_written, 0);
+    // Once the stream goes idle the new message shows.
+    p.on_tick(ms(t0, 700)).unwrap();
+    assert_eq!(
+        *p.sink().0.last().unwrap(),
+        card_yuyv(320, 240, Banner::Lost.text())
+    );
 }

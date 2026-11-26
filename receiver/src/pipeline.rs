@@ -1,6 +1,10 @@
 //! Wires RTP parsing, depacketizing, decoding and the sink together, and
 //! keeps the device fed with a placeholder while no stream is arriving.
 //!
+//! The placeholder is the test card ([`crate::card`]) carrying the current
+//! [`Banner`]. Each message's card is rendered the first time it is shown and
+//! kept, so idle ticks only write a cached frame.
+//!
 //! During ordinary loss recovery (RTP still arriving, waiting for the next
 //! IDR) nothing is written, so consumers keep showing the last good frame.
 //!
@@ -9,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 
+use crate::card::{card_yuyv, Banner};
 use crate::decode::Decoder;
 use crate::depacketize::{Depacketizer, DepacketizerStats, PAYLOAD_TYPE};
 use crate::rtp::RtpPacket;
 use crate::sink::FrameSink;
-use crate::yuv::placeholder_yuyv;
 
 /// Minimum spacing between decoder-error warnings.
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -46,7 +50,9 @@ pub struct Pipeline<S: FrameSink> {
     depacketizer: Depacketizer,
     decoder: Decoder,
     out: Vec<u8>,
-    placeholder: Vec<u8>,
+    /// Rendered test cards, by [`Banner::index`].
+    cards: [Option<Vec<u8>>; Banner::ALL.len()],
+    banner: Banner,
     last_frame: Option<Instant>,
     last_rtp: Option<Instant>,
     last_placeholder: Option<Instant>,
@@ -57,10 +63,13 @@ pub struct Pipeline<S: FrameSink> {
 
 impl<S: FrameSink> Pipeline<S> {
     pub fn new(cfg: PipelineConfig, sink: S) -> anyhow::Result<Self> {
-        let placeholder = placeholder_yuyv(cfg.width, cfg.height);
+        let mut cards: [Option<Vec<u8>>; Banner::ALL.len()] = Default::default();
+        cards[Banner::NoSignal.index()] =
+            Some(card_yuyv(cfg.width, cfg.height, Banner::NoSignal.text()));
         Ok(Self {
             out: vec![0; cfg.width * cfg.height * 2],
-            placeholder,
+            cards,
+            banner: Banner::NoSignal,
             cfg,
             sink,
             depacketizer: Depacketizer::new(),
@@ -133,11 +142,31 @@ impl<S: FrameSink> Pipeline<S> {
             .last_placeholder
             .is_none_or(|t| now.saturating_duration_since(t) >= self.cfg.placeholder_every);
         if due {
-            self.sink.write_frame(&self.placeholder)?;
+            let card = self.cards[self.banner.index()]
+                .as_deref()
+                .expect("the current banner's card is rendered by set_banner");
+            self.sink.write_frame(card)?;
             self.stats.placeholders_written += 1;
             self.last_placeholder = Some(now);
         }
         Ok(())
+    }
+
+    /// The message on the placeholder. A change is written on the next idle
+    /// tick (not after the placeholder cadence); a message's card is rendered
+    /// the first time it is set.
+    pub fn set_banner(&mut self, banner: Banner) {
+        if banner == self.banner {
+            return;
+        }
+        let (w, h) = (self.cfg.width, self.cfg.height);
+        self.cards[banner.index()].get_or_insert_with(|| card_yuyv(w, h, banner.text()));
+        self.banner = banner;
+        self.last_placeholder = None;
+    }
+
+    pub fn banner(&self) -> Banner {
+        self.banner
     }
 
     /// RTP timestamp of the access unit behind the last decoded frame written.

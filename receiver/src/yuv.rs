@@ -1,5 +1,7 @@
 //! I420 -> YUYV conversion and a deterministic "no signal" placeholder frame.
 
+use crate::card::{card_yuyv, Banner};
+
 /// Borrowed planar I420 frame. Strides may exceed the plane widths.
 pub struct I420<'a> {
     pub width: usize,
@@ -43,21 +45,10 @@ pub fn i420_to_yuyv(src: &I420, dst: &mut [u8]) {
     }
 }
 
-/// Deterministic "no signal" frame: dark grey with a lighter centred bar.
+/// The "no signal" placeholder: the test card with `NO SIGNAL` in its band
+/// (see [`crate::card`]). Deterministic.
 pub fn placeholder_yuyv(width: usize, height: usize) -> Vec<u8> {
-    const BG_Y: u8 = 40;
-    const BAR_Y: u8 = 180;
-    let mut out = vec![0u8; width * height * 2];
-    let (x0, x1) = (width / 4, width - width / 4);
-    let (y0, y1) = (height * 7 / 16, height - height * 7 / 16);
-    for (row, line) in out.chunks_exact_mut(width * 2).enumerate() {
-        for (x, px) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let bar = (y0..y1).contains(&row) && (x0..x1).contains(&x);
-            px[0] = if bar { BAR_Y } else { BG_Y };
-            px[1] = 128;
-        }
-    }
-    out
+    card_yuyv(width, height, Banner::NoSignal.text())
 }
 
 #[cfg(test)]
@@ -120,10 +111,13 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_size_and_not_black() {
+    fn placeholder_is_the_no_signal_card() {
         let p = placeholder_yuyv(64, 48);
         assert_eq!(p.len(), 64 * 48 * 2);
         assert!(p.iter().step_by(2).any(|&y| y > 16));
         assert_eq!(p, placeholder_yuyv(64, 48));
+        assert_eq!(p, crate::card::card_yuyv(64, 48, "NO SIGNAL"));
+        // Top-left: the 75% grey bar, not black.
+        assert_eq!(&p[..4], &[180, 128, 180, 128]);
     }
 }

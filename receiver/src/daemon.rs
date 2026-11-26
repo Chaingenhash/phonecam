@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use log::{debug, info, warn};
 
+use crate::card::Banner;
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
@@ -144,6 +145,8 @@ pub enum Action {
     /// A new stream started (new SSRC). The core has already reset its own
     /// RTP clock; the shell only logs it.
     ResetRtpClock,
+    /// The placeholder's message changed (see [`DaemonCore::banner`]).
+    Banner(Banner),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +189,14 @@ pub struct DaemonCore {
     loss_pct: f64,
     /// The usage watcher died: consumers are unknown, on-demand is off.
     usage_watch_lost: bool,
+    /// A stream ran while the current consumer was watching (cleared when
+    /// nobody watches): a lost session is then "lost", not "connecting".
+    streamed_for_consumer: bool,
+    /// The phone reported a camera error or an error stop; cleared when a
+    /// `start` goes out or the phone starts streaming.
+    phone_error: bool,
+    /// The banner last announced with [`Action::Banner`].
+    banner_sent: Option<Banner>,
     /// When "latency sample out of range" was last logged.
     latency_warned: Option<Instant>,
     /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
@@ -231,6 +242,9 @@ impl DaemonCore {
             video: None,
             loss_pct: 0.0,
             usage_watch_lost: false,
+            streamed_for_consumer: false,
+            phone_error: false,
+            banner_sent: None,
             latency_warned: None,
             base: (base, base_us),
             now: base,
@@ -396,6 +410,8 @@ impl DaemonCore {
                     self.od.on_phone_started();
                     self.od.arm_idle_stop(now);
                     self.streaming = true;
+                    self.streamed_for_consumer = true;
+                    self.phone_error = false;
                     // The phone settles its pong clock with `started` (the
                     // clock of the encoder's timestamps): earlier pongs may
                     // be on another clock.
@@ -406,12 +422,15 @@ impl DaemonCore {
                 }
             }
             SessionEvent::Stopped { reason } => {
-                self.od.on_phone_stopped(reason == "requested");
+                let requested = reason == "requested";
+                self.od.on_phone_stopped(requested);
                 self.streaming = false;
+                self.phone_error |= !requested;
             }
             SessionEvent::PhoneError(_) => {
                 self.od.on_phone_stopped(false);
                 self.streaming = false;
+                self.phone_error = true;
             }
             SessionEvent::Pong {
                 pc_send_us,
@@ -511,9 +530,38 @@ impl DaemonCore {
         }
         if let Some(cmd) = self.od.poll(now) {
             acts.push(Action::Send(match cmd {
-                Command::Start => self.start_msg(),
+                Command::Start => {
+                    self.phone_error = false;
+                    self.start_msg()
+                }
                 Command::Stop => Msg::Stop,
             }));
+        }
+        if !self.od.consumer_active() {
+            self.streamed_for_consumer = false;
+        }
+        let banner = self.banner();
+        if self.banner_sent != Some(banner) {
+            self.banner_sent = Some(banner);
+            acts.push(Action::Banner(banner));
+        }
+    }
+
+    /// What the placeholder says, from the current state.
+    pub fn banner(&self) -> Banner {
+        if self.pairing.is_none() {
+            return Banner::Unpaired;
+        }
+        let consumer = self.od.consumer_active();
+        match self.conn {
+            Conn::Connected(_) if self.phone_error => Banner::PhoneError,
+            // Once streaming, frames cover the card; if they stall it is
+            // plain "no signal".
+            Conn::Connected(_) if consumer && !self.streaming => Banner::Starting,
+            Conn::Connected(_) => Banner::NoSignal,
+            _ if self.rejected => Banner::Rejected,
+            _ if consumer && self.streamed_for_consumer => Banner::Lost,
+            _ => Banner::Connecting,
         }
     }
 
@@ -853,13 +901,21 @@ fn same_ip(a: IpAddr, b: IpAddr) -> bool {
     a.to_canonical() == b.to_canonical()
 }
 
+/// Control thread -> video thread (never blocks either side).
+enum VideoCtl {
+    /// Accept RTP only from this IP; `None` drops everything.
+    Allow(Option<IpAddr>),
+    /// The placeholder's message.
+    Banner(Banner),
+}
+
 /// Plan 1's receive loop plus the source filter. Returns on `stop` or error.
 fn video_loop<S: FrameSink>(
     sock: UdpSocket,
     mut pipeline: Pipeline<S>,
     stop: &AtomicBool,
     tx: &SyncSender<ShellInput>,
-    allow_rx: &Receiver<Option<IpAddr>>,
+    ctl_rx: &Receiver<VideoCtl>,
 ) -> anyhow::Result<()> {
     let mut allowed: Option<IpAddr> = None;
     let mut foreign = 0u64;
@@ -873,8 +929,11 @@ fn video_loop<S: FrameSink>(
     };
 
     while !stop.load(Ordering::Relaxed) {
-        while let Ok(a) = allow_rx.try_recv() {
-            allowed = a;
+        while let Ok(c) = ctl_rx.try_recv() {
+            match c {
+                VideoCtl::Allow(a) => allowed = a,
+                VideoCtl::Banner(b) => pipeline.set_banner(b),
+            }
         }
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
@@ -1109,7 +1168,7 @@ struct Shell {
     /// Attempt counter: events from an older attempt are stale.
     gen: u64,
     tx: SyncSender<ShellInput>,
-    allow_tx: mpsc::Sender<Option<IpAddr>>,
+    video_tx: mpsc::Sender<VideoCtl>,
     pairing_path: PathBuf,
     pair_job: Option<PairJob>,
     jobs: u64,
@@ -1283,9 +1342,13 @@ impl Shell {
                         Some(ip) => info!("accepting RTP from {ip}"),
                         None => info!("accepting no RTP (no authenticated phone)"),
                     }
-                    let _ = self.allow_tx.send(ip);
+                    let _ = self.video_tx.send(VideoCtl::Allow(ip));
                 }
                 Action::ResetRtpClock => debug!("new stream: RTP clock reset"),
+                Action::Banner(b) => {
+                    debug!("placeholder: {}", b.text());
+                    let _ = self.video_tx.send(VideoCtl::Banner(b));
+                }
             }
         }
     }
@@ -1373,7 +1436,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         cfg.bind, cfg.udp_port, cfg.width, cfg.height, cfg.fps
     );
     let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE);
-    let (allow_tx, allow_rx) = mpsc::channel();
+    let (video_tx, video_rx) = mpsc::channel();
     let (exit_tx, exited) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -1413,7 +1476,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         thread::Builder::new().name("video".into()).spawn(move || {
             let _guard = guard;
             let pipeline = Pipeline::new(pipeline_cfg, sink)?;
-            video_loop(sock, pipeline, &stop, &tx, &allow_rx)
+            video_loop(sock, pipeline, &stop, &tx, &video_rx)
         })?
     };
     let shell = Shell {
@@ -1422,7 +1485,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         session: None,
         gen: 0,
         tx: tx.clone(),
-        allow_tx,
+        video_tx,
         pair_job: None,
         jobs: 0,
     };

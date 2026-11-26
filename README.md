@@ -113,7 +113,7 @@ Flags (they override the config file):
 | `--height` | `720` | frame height (even, up to 4096) |
 | `--watch-usage` | off | log every consumer start/stop at info level |
 
-Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone streams, the device shows a placeholder image. During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
+Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone streams, the device shows a colour-bar test card whose middle band says what the daemon is doing: `Connecting to phone...`, `Starting phone camera...`, `Phone connection lost - reconnecting...`, `Phone camera not paired - run: phonecam pair`, `Phone rejected this PC - run: phonecam pair`, `Phone camera error - see phonecam status`, or `NO SIGNAL` when idle (`cargo run --example card -- <dir>` writes them all as PPM images). During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
 
 ## Android app
 
