@@ -87,4 +87,12 @@ class OrientationBufferTest {
         assertEquals(1280 to 960, pickCaptureSize(sup - (1440 to 1080), 1440 to 1080, 720))
         assertNull(pickCaptureSize(listOf(1920 to 1080, 640 to 480), 1440 to 1080, 720))
     }
+
+    @Test
+    fun lensHfovNullWhenGeometryMissing() {
+        assertEquals(null, lensHfovOrNull(null, 6.4f, 4000, 3000, 1440, 1080))
+        assertEquals(null, lensHfovOrNull(5.0f, null, 4000, 3000, 1440, 1080))
+        assertEquals(null, lensHfovOrNull(5.0f, 6.4f, null, null, 1440, 1080))
+        assertEquals(hfovDeg(5.0f, 6.4f, 4000, 3000, 1440, 1080), lensHfovOrNull(5.0f, 6.4f, 4000, 3000, 1440, 1080)!!, 1e-4f)
+    }
 }

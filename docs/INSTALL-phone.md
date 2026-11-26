@@ -19,7 +19,7 @@ covers the phone. The computer part (Windows) comes separately.
 
 1. Open **phonecam**.
 2. Allow **Camera** and **Notifications** when asked. The camera is only used
-   while your computer is in a call that uses "Phone Camera".
+   while your computer is in a call that uses the phone as its camera.
 
 ## 3. One-time settings (so it works after a restart)
 
@@ -39,12 +39,14 @@ after every restart; phonecam starts after that.
 ## 4. Pair with your computer
 
 1. On the phone, tap **Pair new PC**. A countdown starts.
-2. On the computer, start pairing (the computer program shows a 6-digit code).
+2. On the computer, start pairing in the phonecam program there (it shows a
+   6-digit code; the exact steps come with the computer program).
 3. Type that code on the phone and tap **Pair**. The phone then shows
    "Paired with: <computer name>".
 
-From now on: open a call (Meet, Teams, …) on the computer, choose the camera
-**Phone Camera**, and the phone's back camera turns on by itself. Point the back
+From now on: open a call (Meet, Teams, …) on the computer and choose the phone
+camera there (its name comes with the computer program); the phone's back
+camera turns on by itself. Point the back
 camera at you, for example with the phone on a stand.
 
 ## Good to know
@@ -52,8 +54,8 @@ camera at you, for example with the phone on a stand.
 - The phone can stay with its screen off; it is fine to keep it on a charger.
 - If the main screen says **Horizon lock not available on this phone**, the
   picture still works; it just won't straighten itself when the phone is tilted.
-- If a call shows a test card saying **Phone camera blocked – open phonecam on the
-  phone once**, open the app on the phone; the picture comes back within a few
-  seconds.
+- If the computer reports that the phone camera is blocked (for example a test
+  picture saying so), open the phonecam app on the phone once; the picture comes
+  back by itself.
 - **Updates:** a newer `phonecam-x.y.z.apk` installs over the old one and keeps
   the pairing.

@@ -41,11 +41,14 @@ android {
 
     buildTypes {
         debug {
-            // Lets a debug build sit next to the release build on the same phone.
+            // Lets a debug build sit next to the release build on the same phone; its own
+            // control port (advertised over mDNS) so both can run at once.
             applicationIdSuffix = ".debug"
+            buildConfigField("int", "CONTROL_PORT", "5006")
         }
         release {
             isMinifyEnabled = false
+            buildConfigField("int", "CONTROL_PORT", "5005")
             signingConfig = signingConfigs.findByName("release")
         }
     }

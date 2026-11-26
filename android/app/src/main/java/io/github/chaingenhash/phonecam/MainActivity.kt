@@ -240,8 +240,8 @@ class MainActivity : Activity() {
         codeLabel.text = when {
             ask != null && ask.failedAttempts > 0 ->
                 "Wrong code (${ask.failedAttempts} of 3 attempts used). Type the code shown on ${ask.pcName}:"
-            ask != null -> "Code from ${ask.pcName} (shown by  phonecam pair):"
-            left != null -> "Pairing mode: run  phonecam pair  on the PC"
+            ask != null -> "Type the code shown on ${ask.pcName}:"
+            left != null -> "Pairing mode: now start pairing on the PC"
             else -> ""
         }
     }

@@ -163,8 +163,12 @@ class CameraStreamer(
         val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
         val phys = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
         val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-        if (focal == null || phys == null || active == null) throw IllegalStateException("lens geometry missing")
-        val hfov = hfovDeg(focal, phys.width, active.width(), active.height(), capture.first, capture.second)
+        val hfov = lensHfovOrNull(focal, phys?.width, active?.width(), active?.height(), capture.first, capture.second)
+        if (hfov == null) {
+            Log.i(TAG, "orientation: off (lens geometry missing); streaming ${requested.width}x${requested.height}")
+            cameraInfo = CameraInfo(0f, so, requested.width, requested.height, false)
+            return
+        }
         Log.i(TAG, "orientation: on, capture ${capture.first}x${capture.second}, hfov %.1f deg, sensor_orientation $so, sensor present true".format(hfov))
         cfg = requested.copy(width = capture.first, height = capture.second)
         cameraInfo = CameraInfo(hfov, so, capture.first, capture.second, true)

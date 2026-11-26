@@ -116,3 +116,14 @@ fun pickCaptureSize(supported: List<Pair<Int, Int>>, want: Pair<Int, Int>, minHe
         .filter { it.first * 3 == it.second * 4 && it.second >= minHeight }
         .minByOrNull { abs(it.first.toLong() * it.second - target) }
 }
+
+/**
+ * [hfovDeg] when the camera reports its lens geometry, else null (some phones omit it; the
+ * stream then runs without horizon lock instead of failing).
+ */
+fun lensHfovOrNull(
+    focalMm: Float?, sensorWidthMm: Float?, activeW: Int?, activeH: Int?, captureW: Int, captureH: Int,
+): Float? {
+    if (focalMm == null || sensorWidthMm == null || activeW == null || activeH == null) return null
+    return hfovDeg(focalMm, sensorWidthMm, activeW, activeH, captureW, captureH)
+}

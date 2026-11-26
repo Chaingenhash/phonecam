@@ -320,7 +320,8 @@ class ControlServer(
     }
 
     companion object {
-        const val PORT = 5005
+        /** 5005 for the release app, 5006 for the debug app (both advertised over mDNS). */
+        val PORT = io.github.chaingenhash.phonecam.BuildConfig.CONTROL_PORT
         private const val TAG = "phonecam"
         private const val BIND_RETRY_MS = 2_000L
     }
