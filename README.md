@@ -35,7 +35,7 @@ sudo ufw allow from 192.168.1.0/24 to any port 5004 proto udp comment phonecam
 ## Running the receiver
 
 ```bash
-cd receiver && cargo run --release -- --device /dev/video10 --port 5004
+cd receiver && cargo run --release -- daemon --device /dev/video10 --port 5004
 ```
 
 Flags:
@@ -48,7 +48,7 @@ Flags:
 | `--width` | `1280` | frame width (even, up to 4096) |
 | `--height` | `720` | frame height (even, up to 4096) |
 
-**The phone's resolution and the receiver's must match.** The app sends 720p (1280x720) or 1080p (1920x1080); for 1080p run the receiver with `--width 1920 --height 1080`. Frames of a different size are not shown (the device keeps the placeholder).
+**The phone's resolution and the receiver's must match.** The app sends 720p (1280x720) or 1080p (1920x1080); for 1080p run the receiver with `daemon --width 1920 --height 1080`. Frames of a different size are not shown (the device keeps the placeholder).
 
 Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone connects, the device shows a placeholder image. During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
 

@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use log::info;
 
-use phonecam_receiver::pipeline::{Pipeline, PipelineConfig};
-use phonecam_receiver::sink::{watch_client_usage, LoopbackSink};
+use phonecam::pipeline::{Pipeline, PipelineConfig};
+use phonecam::sink::{watch_client_usage, LoopbackSink};
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
 /// About 0.5 s of a 1080p stream at 8 Mbit/s: enough to ride out a scheduling
@@ -21,10 +21,19 @@ const RCVBUF_BYTES: libc::c_int = 512 * 1024;
 const MAX_DIMENSION: u32 = 4096;
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Receive a phone camera stream and expose it as a webcam"
-)]
+#[command(version, about = "Use a phone as a webcam")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Receive a phone camera stream and expose it as a webcam.
+    Daemon(Args),
+}
+
+#[derive(clap::Args)]
 struct Args {
     /// v4l2loopback output device.
     #[arg(long, default_value = "/dev/video10")]
@@ -107,8 +116,12 @@ fn set_rcvbuf(sock: &UdpSocket, bytes: libc::c_int) -> io::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let args = Args::parse();
+    match Cli::parse().command {
+        Command::Daemon(args) => daemon(args),
+    }
+}
 
+fn daemon(args: Args) -> anyhow::Result<()> {
     if args.watch_usage {
         // A second fd: event subscriptions are per open file. Detached thread;
         // it dies with the process.
@@ -230,10 +243,13 @@ mod tests {
 
     #[test]
     fn cli_rejects_bad_sizes() {
-        assert!(Args::try_parse_from(["r", "--width", "0"]).is_err());
-        assert!(Args::try_parse_from(["r", "--height", "721"]).is_err());
-        assert!(Args::try_parse_from(["r", "--width", "8192"]).is_err());
-        let a = Args::try_parse_from(["r", "--width", "1920", "--height", "1080"]).unwrap();
+        assert!(Cli::try_parse_from(["r", "daemon", "--width", "0"]).is_err());
+        assert!(Cli::try_parse_from(["r", "daemon", "--height", "721"]).is_err());
+        assert!(Cli::try_parse_from(["r", "daemon", "--width", "8192"]).is_err());
+        let Command::Daemon(a) =
+            Cli::try_parse_from(["r", "daemon", "--width", "1920", "--height", "1080"])
+                .unwrap()
+                .command;
         assert_eq!((a.width, a.height), (1920, 1080));
     }
 

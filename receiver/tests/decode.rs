@@ -1,7 +1,7 @@
 mod testutil;
 
-use phonecam_receiver::decode::Decoder;
-use phonecam_receiver::depacketize::AccessUnit;
+use phonecam::decode::Decoder;
+use phonecam::depacketize::AccessUnit;
 use testutil::{encode_test_frames, nal_types};
 
 fn au(data: Vec<u8>, i: usize) -> AccessUnit {

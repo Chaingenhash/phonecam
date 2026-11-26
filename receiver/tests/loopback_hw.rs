@@ -1,5 +1,5 @@
 //! Hardware test: needs a configured v4l2loopback device and `v4l2-ctl`
-//! (v4l-utils). Make sure no phonecam-receiver is using the device.
+//! (v4l-utils). Make sure no phonecam daemon is using the device.
 //! Run: PHONECAM_TEST_DEVICE=/dev/video10 cargo test --test loopback_hw -- --ignored
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use phonecam_receiver::sink::{FrameSink, LoopbackSink};
+use phonecam::sink::{FrameSink, LoopbackSink};
 
 /// The reader is killed if it hasn't finished by then, so the test can't hang.
 const READER_DEADLINE: Duration = Duration::from_secs(10);

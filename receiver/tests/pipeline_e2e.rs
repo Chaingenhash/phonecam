@@ -3,10 +3,10 @@ mod testutil;
 use std::io;
 use std::time::{Duration, Instant};
 
-use phonecam_receiver::packetize::packetize;
-use phonecam_receiver::pipeline::{Pipeline, PipelineConfig};
-use phonecam_receiver::sink::FrameSink;
-use phonecam_receiver::yuv::placeholder_yuyv;
+use phonecam::packetize::packetize;
+use phonecam::pipeline::{Pipeline, PipelineConfig};
+use phonecam::sink::FrameSink;
+use phonecam::yuv::placeholder_yuyv;
 use testutil::encode_test_frames;
 
 #[derive(Default)]
