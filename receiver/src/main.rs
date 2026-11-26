@@ -125,7 +125,7 @@ fn simple(client: &mut StatusClient, req: StatusRequest, done: &str) -> anyhow::
 }
 
 fn client_command(cmd: Command) -> anyhow::Result<()> {
-    let mut client = StatusClient::connect(&socket_path())?;
+    let mut client = StatusClient::connect(&socket_path()?)?;
     match cmd {
         Command::Daemon(_) => unreachable!("not a client command"),
         Command::Pair { phone } => {

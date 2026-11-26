@@ -926,7 +926,6 @@ struct PairWorker {
     pc_id: String,
     /// The phone the user chose (`--phone`), checked against its `hello`.
     want_phone: Option<String>,
-    pairing_path: PathBuf,
     /// The client's `Pair` request.
     reply: mpsc::Sender<StatusReply>,
     closed: Option<Receiver<()>>,
@@ -998,14 +997,9 @@ impl PairWorker {
             }
         };
         match pip.confirm(&code) {
-            Ok(p) => match save_pairing(&self.pairing_path, &p) {
-                Ok(()) => Some((p, reply)),
-                Err(e) => {
-                    warn!("pairing succeeded but was not saved: {e:#}");
-                    let _ = reply.send(error(format!("pairing not saved: {e:#}")));
-                    None
-                }
-            },
+            // The control thread saves it, so a racing Forget cannot leave
+            // disk and state disagreeing.
+            Ok(p) => Some((p, reply)),
             Err(e) => {
                 info!("pairing failed: {e:#}");
                 let msg = if e.to_string() == "code mismatch" {
@@ -1072,6 +1066,10 @@ impl Shell {
                 }
                 _ => {
                     info!("pairing forgotten");
+                    // Dropping the job's code channel makes its worker abort.
+                    if self.pair_job.take().is_some() {
+                        info!("pairing in progress cancelled");
+                    }
                     self.core
                         .handle(DaemonInput::Status(StatusRequest::Forget, reply), now)
                 }
@@ -1107,7 +1105,6 @@ impl Shell {
                 .pairing()
                 .map_or_else(new_pc_id, |p| p.pc_id.clone()),
             want_phone: phone_id,
-            pairing_path: self.pairing_path.clone(),
             reply,
             closed,
             code_rx,
@@ -1127,6 +1124,38 @@ impl Shell {
             }
             Err(e) => Some(error(format!("cannot start pairing: {e}"))),
         }
+    }
+
+    /// A pairing worker finished. Only the current job may install its
+    /// pairing (a `Forget` since then cancelled it); saving happens here, on
+    /// the control thread, so disk and state change together.
+    fn pair_ended(
+        &mut self,
+        job: u64,
+        paired: Option<(Pairing, mpsc::Sender<StatusReply>)>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let current = self.pair_job.as_ref().is_some_and(|j| j.id == job);
+        if current {
+            self.pair_job = None;
+        }
+        let Some((p, reply)) = paired else {
+            return Vec::new();
+        };
+        if !current {
+            let _ = reply.send(error("pairing cancelled by `phonecam forget`"));
+            return Vec::new();
+        }
+        if let Err(e) = save_pairing(&self.pairing_path, &p) {
+            warn!("pairing succeeded but was not saved: {e:#}");
+            let _ = reply.send(error(format!("pairing not saved: {e:#}")));
+            return Vec::new();
+        }
+        info!("paired with {} ({})", p.phone_name, p.phone_id);
+        let name = p.phone_name.clone();
+        let acts = self.core.set_pairing(Some(p), now);
+        let _ = reply.send(StatusReply::Paired { phone_name: name });
+        acts
     }
 
     fn apply(&mut self, acts: Vec<Action>, now: Instant) {
@@ -1224,21 +1253,7 @@ fn control_loop(mut sh: Shell, rx: Receiver<ShellInput>) {
                 sh.core.handle(DaemonInput::ConnectFailed(e), now)
             }
             Ok(ShellInput::Session(..) | ShellInput::ConnectFailed(..)) => Vec::new(),
-            Ok(ShellInput::PairEnded { job, paired }) => {
-                if sh.pair_job.as_ref().is_some_and(|j| j.id == job) {
-                    sh.pair_job = None;
-                }
-                match paired {
-                    Some((p, reply)) => {
-                        info!("paired with {} ({})", p.phone_name, p.phone_id);
-                        let name = p.phone_name.clone();
-                        let acts = sh.core.set_pairing(Some(p), now);
-                        let _ = reply.send(StatusReply::Paired { phone_name: name });
-                        acts
-                    }
-                    None => Vec::new(),
-                }
-            }
+            Ok(ShellInput::PairEnded { job, paired }) => sh.pair_ended(job, paired, now),
             Ok(ShellInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => sh.core.tick(now),
         };
@@ -1372,6 +1387,7 @@ pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
         Some(p) => info!("paired with {} ({})", p.phone_name, p.phone_id),
         None => info!("not paired; run `phonecam pair` (writing placeholders meanwhile)"),
     }
+    let sock_path = status::socket_path()?;
     let sink = LoopbackSink::open(device, cfg.width, cfg.height)?;
     // A second fd: event subscriptions are per open file.
     let usage_dev = std::fs::OpenOptions::new()
@@ -1382,7 +1398,6 @@ pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
     let log_usage = cfg.log_usage;
     info!("writing to {}", device.display());
     let handle = spawn(cfg, pairing, sink)?;
-    let sock_path = status::socket_path();
     let _server = serve_status(&sock_path, handle.sender())?;
     info!("status socket: {}", sock_path.display());
     let input = handle.sender();

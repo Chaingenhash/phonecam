@@ -70,7 +70,7 @@ A wrong code aborts the pairing; start again from step 1. `phonecam forget` dele
 | `phonecam forget` | forget the paired phone |
 | `phonecam start` | ask the phone to stream now (after it stopped on an error) |
 
-The client commands talk to the daemon over `$XDG_RUNTIME_DIR/phonecam.sock`; if the daemon is not running they say so (`systemctl --user start phonecam`).
+The client commands talk to the daemon over `$XDG_RUNTIME_DIR/phonecam.sock` (or `/run/user/$UID/phonecam.sock` when `XDG_RUNTIME_DIR` is unset; there is no `/tmp` fallback) and only to a daemon running as your own user; if the daemon is not running they say so (`systemctl --user start phonecam`).
 
 ```
 $ phonecam status

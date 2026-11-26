@@ -8,7 +8,8 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,19 +78,74 @@ pub struct StatusSnapshot {
     pub battery_c: Option<f32>,
 }
 
-/// `$XDG_RUNTIME_DIR/phonecam.sock`, else `/tmp/phonecam-$UID.sock`.
-pub fn socket_path() -> PathBuf {
+fn my_uid() -> u32 {
     // SAFETY: getuid cannot fail and has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    socket_path_for(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), uid)
+    unsafe { libc::getuid() }
 }
 
-/// [`socket_path`] for a given `XDG_RUNTIME_DIR` value and uid.
-pub fn socket_path_for(xdg_runtime_dir: Option<&OsStr>, uid: u32) -> PathBuf {
-    match xdg_runtime_dir {
-        Some(d) if !d.is_empty() => Path::new(d).join("phonecam.sock"),
-        _ => PathBuf::from(format!("/tmp/phonecam-{uid}.sock")),
+/// `$XDG_RUNTIME_DIR/phonecam.sock`, else `/run/user/$UID/phonecam.sock` if
+/// that directory is ours and private. Never a shared directory such as
+/// `/tmp`, where another user could plant the socket.
+pub fn socket_path() -> anyhow::Result<PathBuf> {
+    socket_path_for(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        my_uid(),
+        Path::new("/run/user"),
+    )
+}
+
+/// [`socket_path`] for a given `XDG_RUNTIME_DIR` value, uid and `/run/user`.
+pub fn socket_path_for(
+    xdg_runtime_dir: Option<&OsStr>,
+    uid: u32,
+    run_user: &Path,
+) -> anyhow::Result<PathBuf> {
+    if let Some(d) = xdg_runtime_dir.filter(|d| !d.is_empty()) {
+        return Ok(Path::new(d).join("phonecam.sock"));
     }
+    let dir = run_user.join(uid.to_string());
+    let ok = fs::symlink_metadata(&dir).is_ok_and(|m| {
+        m.is_dir() && m.uid() == uid && m.uid() == my_uid() && m.mode() & 0o777 == 0o700
+    });
+    if !ok {
+        bail!("no user runtime directory (XDG_RUNTIME_DIR); log in through a systemd session");
+    }
+    Ok(dir.join("phonecam.sock"))
+}
+
+/// The uid of the process at the other end of `s` (`SO_PEERCRED`).
+pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the fd is valid for the lifetime of `s`; `cred` and `len` are
+    // live and `len` holds the size of `cred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(cred.uid)
+    }
+}
+
+/// The daemon must run as us: anything else could be a planted socket
+/// waiting for the pairing code.
+pub fn check_peer_uid(peer: u32, me: u32) -> anyhow::Result<()> {
+    if peer != me {
+        bail!("refusing to talk to the status socket: it is served by uid {peer}, not by you (uid {me})");
+    }
+    Ok(())
 }
 
 /// One client connection, as seen by a request handler.
@@ -137,8 +193,37 @@ impl Drop for StatusServer {
 }
 
 /// Bind `path`, replacing a stale socket file only when nothing answers on it.
+/// `bind(2)` with umask 077, so the socket is never reachable by others,
+/// not even before the chmod.
+fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    // SAFETY: umask has no preconditions. It is process-wide; files created
+    // meanwhile by other threads only get stricter modes, and are restored.
+    let old = unsafe { libc::umask(0o077) };
+    let r = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    r
+}
+
+/// Bind `path`, replacing a stale socket file only when it is our own socket
+/// and nothing answers on it.
 fn bind(path: &Path) -> anyhow::Result<UnixListener> {
-    match UnixListener::bind(path) {
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() {
+            bail!(
+                "{} exists and is not a socket; remove it and restart",
+                path.display()
+            );
+        }
+        if m.uid() != my_uid() {
+            bail!(
+                "{} belongs to uid {}, not to us; refusing to use it",
+                path.display(),
+                m.uid()
+            );
+        }
+    }
+    match bind_private(path) {
         Ok(l) => return Ok(l),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
         Err(e) => return Err(e).with_context(|| format!("binding {}", path.display())),
@@ -151,7 +236,7 @@ fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     }
     debug!("removing stale socket {}", path.display());
     fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
-    UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))
+    bind_private(path).with_context(|| format!("binding {}", path.display()))
 }
 
 /// Serve the status socket at `path` (mode 0600). `handler` runs on the
@@ -260,6 +345,11 @@ impl StatusClient {
             }
             Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
         };
+        // Before sending anything (the pairing code above all).
+        check_peer_uid(
+            peer_uid(&s).context("reading the daemon's credentials")?,
+            my_uid(),
+        )?;
         s.set_read_timeout(Some(CLIENT_REPLY_TIMEOUT))?;
         Ok(Self {
             reader: BufReader::new(s.try_clone()?),

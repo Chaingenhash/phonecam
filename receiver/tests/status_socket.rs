@@ -124,20 +124,69 @@ fn closed_signal_fires_when_the_client_leaves() {
     }
 }
 
+fn my_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
 #[test]
-fn socket_path_prefers_xdg_runtime_dir() {
+fn socket_path_rules() {
+    let uid = my_uid();
+    let base = tmpdir("rundir");
+    // XDG_RUNTIME_DIR set: used as is.
     assert_eq!(
-        socket_path_for(Some("/run/user/1000".as_ref()), 1000),
+        socket_path_for(Some("/run/user/1000".as_ref()), uid, &base).unwrap(),
         Path::new("/run/user/1000/phonecam.sock")
     );
+    // Unset (or empty), no <base>/<uid>: a clear error, never /tmp.
+    for xdg in [None, Some("".as_ref())] {
+        let e = socket_path_for(xdg, uid, &base).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no user runtime directory"),
+            "{e:#}"
+        );
+    }
+    // Unset, <base>/<uid> ours and 0700: used.
+    let dir = base.join(uid.to_string());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
-        socket_path_for(None, 1000),
-        Path::new("/tmp/phonecam-1000.sock")
+        socket_path_for(None, uid, &base).unwrap(),
+        dir.join("phonecam.sock")
     );
-    assert_eq!(
-        socket_path_for(Some("".as_ref()), 42),
-        Path::new("/tmp/phonecam-42.sock")
-    );
+    // Too open: refused.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(socket_path_for(None, uid, &base).is_err());
+    // Not ours (another uid's directory name): refused.
+    let other = base.join((uid + 1).to_string());
+    std::fs::create_dir(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(socket_path_for(None, uid + 1, &base).is_err());
+}
+
+#[test]
+fn peer_uid_is_checked() {
+    assert!(status::check_peer_uid(1000, 1000).is_ok());
+    let e = status::check_peer_uid(0, 1000).unwrap_err();
+    assert!(format!("{e:#}").contains("uid 0"), "{e:#}");
+    // Our own daemon passes the real SO_PEERCRED check.
+    let path = tmpdir("peercred").join("phonecam.sock");
+    let _srv = status::serve(&path, |_, _| StatusReply::Ok).unwrap();
+    let mut c = StatusClient::connect(&path).unwrap();
+    assert_eq!(c.request(&StatusRequest::Start).unwrap(), StatusReply::Ok);
+    let s = UnixStream::connect(&path).unwrap();
+    assert_eq!(status::peer_uid(&s).unwrap(), my_uid());
+}
+
+#[test]
+fn a_non_socket_at_the_path_is_not_removed() {
+    let path = tmpdir("notsock").join("phonecam.sock");
+    std::fs::write(&path, "precious").unwrap();
+    let e = status::serve(&path, |_, _| StatusReply::Ok)
+        .err()
+        .expect("must refuse");
+    assert!(format!("{e:#}").contains("not a socket"), "{e:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
 }
 
 #[test]
@@ -385,6 +434,37 @@ fn pair_wrong_code_over_socket() {
         matches!(r, StatusReply::AwaitingCode | StatusReply::Error { .. }),
         "{r:?}"
     );
+    d.shutdown();
+}
+
+#[test]
+fn forget_cancels_a_pairing_in_progress() {
+    let phone = FakePhone::spawn(None, true);
+    let dir = tmpdir("forgetpair");
+    let pairing_path = dir.join("pairing.json");
+    let sock = dir.join("phonecam.sock");
+    let d = daemon::spawn(daemon_cfg(&phone, pairing_path.clone()), None, NullSink).unwrap();
+    let _srv = daemon::serve_status(&sock, d.sender()).unwrap();
+    let mut c = StatusClient::connect(&sock).unwrap();
+    assert_eq!(
+        c.request(&StatusRequest::Pair { phone_id: None }).unwrap(),
+        StatusReply::AwaitingCode
+    );
+    let code = wait_code(&phone);
+    let mut other = StatusClient::connect(&sock).unwrap();
+    assert_eq!(
+        other.request(&StatusRequest::Forget).unwrap(),
+        StatusReply::Ok
+    );
+    assert!(phone.wait_received(Duration::from_secs(3), |m| {
+        *m == phonecam::control::proto::Msg::PairAbort
+    }));
+    assert!(matches!(
+        c.request(&StatusRequest::PairCode { code }).unwrap(),
+        StatusReply::Error { .. }
+    ));
+    assert!(!pairing_path.exists());
+    assert_eq!(status_of(&mut c).connection, "unpaired");
     d.shutdown();
 }
 
