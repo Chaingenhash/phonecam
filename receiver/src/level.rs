@@ -27,6 +27,10 @@ const ZOOM_OUT_S: f32 = 0.5;
 const ZOOM_SEARCH_ITERS: usize = 20;
 /// Give up widening the zoom search beyond this (a degenerate pose).
 const ZOOM_SEARCH_MAX: f32 = 64.0;
+/// Shake smoothing may hold the view at most this far from the actual pose;
+/// larger gaps (intentional moves) are passed through. Bounds the zoom the
+/// smoothing lag can demand.
+const MAX_SMOOTH_CORRECTION_DEG: f32 = 4.0;
 
 /// Unit quaternion `w + xi + yj + zk`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +67,11 @@ impl Quat {
             y: self.y / n,
             z: self.z / n,
         }
+    }
+
+    /// Rotation angle between two orientations, in radians.
+    fn angle_to(self, o: Quat) -> f32 {
+        2.0 * self.dot(o).abs().min(1.0).acos()
     }
 
     fn dot(self, o: Quat) -> f32 {
@@ -256,26 +265,30 @@ impl Leveler {
 
     /// Level the frame captured at orientation `q`, `dt_s` after the previous one.
     pub fn update(&mut self, q: Quat, dt_s: f32) -> LevelView {
-        let smoothed = match self.smoothed {
+        let mut smoothed = match self.smoothed {
             Some(prev) if self.smooth_s > 0.0 => prev.slerp(q, 1.0 - (-dt_s / self.smooth_s).exp()),
             _ => q,
         };
-        self.smoothed = Some(smoothed);
+        let gap = smoothed.angle_to(q);
+        let max_gap = MAX_SMOOTH_CORRECTION_DEG.to_radians();
+        if gap > max_gap {
+            smoothed = q.slerp(smoothed, max_gap / gap);
+        }
 
-        let actual = mul(&q.to_mat3(), &self.cam_axes);
-        let smooth = mul(&smoothed.to_mat3(), &self.cam_axes);
-        // World up in the smoothed camera frame: Rᵀ·(0,0,1) = third row of R.
-        let up = smooth[2];
-        let roll = if up[2].abs() > FLAT_DEG.to_radians().cos() {
-            self.last_roll
-        } else {
-            up[0].atan2(-up[1])
+        let (mut roll, mut correction) = self.target(q, smoothed);
+        let needed = match self.needed_zoom(&correction) {
+            Some(z) => z,
+            None => {
+                // Safety net: no zoom hides the smoothing lag; level the
+                // actual pose this frame and restart smoothing from it.
+                smoothed = q;
+                (roll, correction) = self.target(q, q);
+                self.needed_zoom(&correction).unwrap_or(ZOOM_SEARCH_MAX)
+            }
         };
+        self.smoothed = Some(smoothed);
         self.last_roll = roll;
-        let target = mul(&smooth, &rot_z(roll));
-        let correction = mul(&transpose(&actual), &target);
 
-        let needed = self.needed_zoom(&correction);
         let zoom = match self.zoom {
             Some(cur) if needed <= cur => {
                 let eased = cur + (needed - cur) * (1.0 - (-dt_s / ZOOM_OUT_S).exp());
@@ -294,6 +307,22 @@ impl Leveler {
             roll_deg: roll.to_degrees(),
             zoom,
         }
+    }
+
+    /// Roll φ and correction C = R_a,camᵀ · R_s,cam · Rz(φ) for actual
+    /// orientation `q` and smoothed orientation `smoothed`.
+    fn target(&self, q: Quat, smoothed: Quat) -> (f32, M3) {
+        let actual = mul(&q.to_mat3(), &self.cam_axes);
+        let smooth = mul(&smoothed.to_mat3(), &self.cam_axes);
+        // World up in the smoothed camera frame: Rᵀ·(0,0,1) = third row of R.
+        let up = smooth[2];
+        let roll = if up[2].abs() > FLAT_DEG.to_radians().cos() {
+            self.last_roll
+        } else {
+            up[0].atan2(-up[1])
+        };
+        let target = mul(&smooth, &rot_z(roll));
+        (roll, mul(&transpose(&actual), &target))
     }
 
     /// H = K · C · K_out⁻¹, K_out with focal `f · zoom / base_scale` centred
@@ -324,15 +353,18 @@ impl Leveler {
     }
 
     /// Smallest zoom ≥ 1 (the centre crop) whose output corners all map
-    /// inside the source.
-    fn needed_zoom(&self, correction: &M3) -> f32 {
+    /// inside the source; `None` if none up to `ZOOM_SEARCH_MAX` does.
+    fn needed_zoom(&self, correction: &M3) -> Option<f32> {
         let fits = |z: f32| self.corners_inside(&self.homography(correction, z));
         let mut lo = 1.0;
         if fits(lo) {
-            return lo;
+            return Some(lo);
         }
         let mut hi = 2.0;
-        while !fits(hi) && hi < ZOOM_SEARCH_MAX {
+        while !fits(hi) {
+            if hi >= ZOOM_SEARCH_MAX {
+                return None;
+            }
             lo = hi;
             hi *= 2.0;
         }
@@ -344,7 +376,7 @@ impl Leveler {
                 lo = mid;
             }
         }
-        hi
+        Some(hi)
     }
 }
 
@@ -561,12 +593,10 @@ mod tests {
     fn smoothing_lags_then_converges() {
         let mut lv = leveler(0.25);
         lv.update(pose(0.0), DT);
+        // One frame of lag: the slerp alone would leave ~8.75° to go; the
+        // MAX_SMOOTH_CORRECTION_DEG cap holds it at 4°, so roll ≈ 6°.
         let v = lv.update(pose(-10.0), DT);
-        assert!(
-            v.roll_deg.abs() < 10.0 && v.roll_deg > 0.0,
-            "one frame: {}",
-            v.roll_deg
-        );
+        assert!((v.roll_deg - 6.0).abs() < 0.2, "one frame: {}", v.roll_deg);
         let mut v = v;
         for _ in 0..60 {
             v = lv.update(pose(-10.0), DT);
@@ -627,5 +657,48 @@ mod tests {
         let q = Quat::from_i16([16384, 16384, 0, 0]);
         let n = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
         assert!((n - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pitch_step_keeps_corners_inside() {
+        // Camera pitched about its (level) image x axis by `deg`.
+        let pitch = |deg: f32| device_quat(&mul(&level_camera(), &rot_x(deg)));
+        let check = |v: &LevelView, what: &str| {
+            assert!(
+                corners_inside(v),
+                "{what}: corner outside at zoom {}",
+                v.zoom
+            );
+            assert!(v.zoom < 2.0, "{what}: zoom {}", v.zoom);
+        };
+        for step in [10.0, 30.0, 60.0] {
+            let mut lv = leveler(0.25);
+            check(&lv.update(pitch(0.0), DT), "start");
+            for frame in 0..60 {
+                check(
+                    &lv.update(pitch(step), DT),
+                    &format!("step {step}, frame {frame}"),
+                );
+            }
+        }
+        // Sweep at 200°/s for 1 s.
+        let mut lv = leveler(0.25);
+        for frame in 0..=30 {
+            let deg = 200.0 * frame as f32 * DT;
+            check(&lv.update(pitch(deg), DT), &format!("sweep {deg}°"));
+        }
+    }
+
+    #[test]
+    fn smoothing_correction_capped_at_4deg() {
+        let mut lv = leveler(0.25);
+        lv.update(pose(0.0), DT);
+        let smoothed = lv.update(pose(-20.0), DT).roll_deg;
+        let unsmoothed = leveler(0.0).update(pose(-20.0), DT).roll_deg;
+        assert!((unsmoothed - 20.0).abs() < 0.5, "unsmoothed {unsmoothed}");
+        assert!(
+            (smoothed - unsmoothed).abs() <= 4.0 + 0.1,
+            "smoothed {smoothed} vs unsmoothed {unsmoothed}"
+        );
     }
 }
