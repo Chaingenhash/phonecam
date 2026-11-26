@@ -3,6 +3,7 @@ package io.github.chaingenhash.phonecam.control
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -80,27 +81,48 @@ class ProtoTest {
         assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(ByteArray(0))) }
     }
 
+    private fun readText(text: String) = Proto.read(ByteArrayInputStream(frame(text.toByteArray())))
+
     @Test
     fun deepNestingRejected() {
         val deep = "{\"t\":\"x\",\"a\":" + "[".repeat(20_000) + "]".repeat(20_000) + "}"
-        assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(frame(deep.toByteArray()))) }
-        // Rejected by our scan, not by the test jar's own depth limit (Android's org.json has none).
-        assertEquals(true, Proto.nestingExceeds(deep, Proto.MAX_DEPTH))
+        assertThrows(IOException::class.java) { readText(deep) }
+        // Rejected by our count, not by the test jar's own depth limit (Android's org.json has none).
+        assertEquals(20_001, Proto.openBrackets(deep))
     }
 
     @Test
-    fun depthLimitIsInclusiveAndIgnoresStrings() {
-        // Object = depth 1, then 63 arrays = depth 64: accepted.
-        val ok = "{\"t\":\"x\",\"a\":" + "[".repeat(63) + "]".repeat(63) + "}"
-        assertEquals("x", Proto.read(ByteArrayInputStream(frame(ok.toByteArray()))).getString("t"))
-        val over = "{\"t\":\"x\",\"a\":" + "[".repeat(64) + "]".repeat(64) + "}"
-        assertThrows(IOException::class.java) { Proto.read(ByteArrayInputStream(frame(over.toByteArray()))) }
-        // Brackets and escaped quotes inside strings do not count.
-        val str = "{\"t\":\"x\",\"s\":\"\\\"" + "[{".repeat(1000) + "\"}"
-        assertEquals("x", Proto.read(ByteArrayInputStream(frame(str.toByteArray()))).getString("t"))
-        // Escaped backslash ends the string, so the brackets after it count: "\\"[[
-        assertEquals(true, Proto.nestingExceeds("\"\\\\\"[[", 1))
-        // Escaped quote keeps the string open, so the brackets inside it do not: "\"[["
-        assertEquals(false, Proto.nestingExceeds("\"\\\"[[\"", 1))
+    fun bracketLimitIsInclusive() {
+        val n = Proto.MAX_OPEN_BRACKETS - 1 // + the outer object
+        assertEquals("x", readText("{\"t\":\"x\",\"a\":" + "[".repeat(n) + "]".repeat(n) + "}").getString("t"))
+        assertThrows(IOException::class.java) {
+            readText("{\"t\":\"x\",\"a\":" + "[".repeat(n + 1) + "]".repeat(n + 1) + "}")
+        }
+    }
+
+    @Test
+    fun bracketsCountEvenWhenQuotedOrCommented() {
+        val n = Proto.MAX_OPEN_BRACKETS
+        // Strings: brackets inside a value count too (strict but sound).
+        assertThrows(IOException::class.java) { readText("{\"t\":\"x\",\"s\":\"" + "[".repeat(n) + "\"}") }
+        // Bypasses of a quote-aware scanner via syntax only Android's lenient org.json accepts.
+        val bypasses = listOf(
+            "{\"t\":\"x\",\"a\":/*\"*/", // block comment hiding a quote
+            "{\"t\":\"x\",\"a\":'\"',\"b\":", // single-quoted string containing a quote
+            "{\"t\":\"x\",\"a\":\"" + "]".repeat(1000) + "\",\"b\":", // closers in a string vs. a net count
+        )
+        for (prefix in bypasses) {
+            val text = prefix + "[".repeat(5000) + "]".repeat(5000) + "}"
+            assertThrows(prefix, IOException::class.java) { readText(text) }
+            assertTrue(Proto.openBrackets(text) > n)
+        }
+    }
+
+    @Test
+    fun hostnameFullOfBracketsStillFits() {
+        val name = "[{".repeat(32) // 64 bytes, the Linux hostname maximum
+        val m = readText(JSONObject().put("t", "pair_start").put("pc_id", "a").put("pc_name", name)
+            .put("pc_commit", "00").toString())
+        assertEquals(name, m.getString("pc_name"))
     }
 }

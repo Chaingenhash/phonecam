@@ -17,11 +17,18 @@ object Proto {
     const val MAX_FRAME = 65536
 
     /**
-     * Deepest `{`/`[` nesting accepted. Android's org.json parses recursively
-     * with no depth limit, so a 64 KiB frame of `[[[[...` would overflow the
-     * stack (an Error, which kills the process) before any JSONException.
+     * Most `{`/`[` characters accepted in one frame, counted everywhere,
+     * including inside strings and comments. Android's org.json parses
+     * recursively with no depth limit, so a 64 KiB frame of `[[[[...` would
+     * overflow the stack (an Error, which kills the process). The total count is
+     * a sound upper bound on parser depth whatever lenient syntax that parser
+     * accepts (comments, single quotes, unquoted literals). A depth count that
+     * tracks quoting, or a net count that subtracts `]`/`}`, is not: closers or
+     * quotes inside strings/comments can hide real nesting. 128 leaves headroom
+     * for a legitimate `pair_start` whose pc_name (a hostname, at most 64 bytes)
+     * is all brackets; nested 128 deep the parser is still far from the stack limit.
      */
-    const val MAX_DEPTH = 64
+    const val MAX_OPEN_BRACKETS = 128
 
     fun write(out: OutputStream, msg: JSONObject) {
         val body = msg.toString().toByteArray(Charsets.UTF_8)
@@ -44,7 +51,7 @@ object Proto {
         val body = ByteArray(len.toInt())
         din.readFully(body)
         val text = String(body, Charsets.UTF_8)
-        if (nestingExceeds(text, MAX_DEPTH)) throw IOException("JSON nested deeper than $MAX_DEPTH")
+        if (openBrackets(text) > MAX_OPEN_BRACKETS) throw IOException("more than $MAX_OPEN_BRACKETS '{'/'[' in frame")
         val msg = try {
             val tok = JSONTokener(text)
             val o = JSONObject(tok)
@@ -59,27 +66,6 @@ object Proto {
         return msg
     }
 
-    /** True if `{`/`[` outside string literals nest deeper than [limit]. */
-    internal fun nestingExceeds(text: String, limit: Int): Boolean {
-        var depth = 0
-        var inString = false
-        var i = 0
-        while (i < text.length) {
-            val c = text[i]
-            if (inString) {
-                when (c) {
-                    '\\' -> i++ // skip the escaped character
-                    '"' -> inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{', '[' -> if (++depth > limit) return true
-                    '}', ']' -> depth--
-                }
-            }
-            i++
-        }
-        return false
-    }
+    /** Number of `{` and `[` characters in [text], quoting ignored on purpose. */
+    internal fun openBrackets(text: String): Int = text.count { it == '{' || it == '[' }
 }

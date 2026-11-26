@@ -475,4 +475,43 @@ class ControlSessionTest {
         s.onMessage(msg("pair_start", "pc_id" to "p", "pc_name" to "lap\u0007top", "pc_commit" to Vectors.ex("commit")), t0)
         assertEquals(ShowCode(Vectors.ex("code"), "laptop"), s.onMessage(pairReveal, t0).single())
     }
+
+    @Test
+    fun sessionThatLostTheLockCannotShowACode() {
+        val window = openWindow()
+        val a = session(window = window)
+        assertEquals(listOf("pair_pub"), pairStart(a).types())
+        // Window closed and reopened ("Pair new PC" again): a's lock is gone.
+        window.close()
+        window.open(t0 + 1)
+        val b = session(window = window)
+        assertEquals(listOf("pair_pub"), pairStart(b).types())
+        val out = a.onMessage(pairReveal, t0 + 2)
+        assertEquals(listOf("pair_abort"), out.types())
+        assertEquals(Close, out.last())
+        assertTrue(out.none { it is ShowCode })
+        // b still holds the lock and proceeds.
+        assertTrue(b.onMessage(pairReveal, t0 + 3).single() is ShowCode)
+    }
+
+    @Test
+    fun confirmRequiresTheLock() {
+        val window = openWindow()
+        val a = revealed(window)
+        window.open(t0 + 1) // reopening drops the owner
+        val out = a.onMessage(msg("pair_confirm", "mac" to Vectors.ex("pc_confirm")), t0 + 2)
+        assertTrue(out.none { it is SavePairing })
+        assertEquals(listOf("pair_abort"), out.types())
+        assertTrue(out.contains(SessionAction.HideCode))
+        assertEquals(Close, out.last())
+    }
+
+    @Test
+    fun reopeningClearsALeakedOwner() {
+        val window = openWindow()
+        pairStart(session(window = window)) // never closed: the lock leaks
+        assertEquals(listOf("pair_refused"), pairStart(session(window = window)).types())
+        window.open(t0 + 1)
+        assertEquals(listOf("pair_pub"), pairStart(session(window = window)).types())
+    }
 }

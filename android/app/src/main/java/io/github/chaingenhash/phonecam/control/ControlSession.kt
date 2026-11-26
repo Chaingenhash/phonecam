@@ -74,6 +74,7 @@ class PairingWindow {
     fun open(nowMs: Long, durationMs: Long = DURATION_MS) {
         until = nowMs + durationMs
         failures = 0
+        owner = null // a new window: no leaked owner can block it
     }
 
     @Synchronized
@@ -97,6 +98,10 @@ class PairingWindow {
 
     @Synchronized
     fun isOpen(nowMs: Long): Boolean = until?.let { nowMs < it } ?: false
+
+    /** Open and locked to [who]: the pairing steps after `pair_start` require this. */
+    @Synchronized
+    fun isOwnedBy(who: Any, nowMs: Long): Boolean = isOpen(nowMs) && owner === who
 
     @Synchronized
     fun recordFailedConfirm() {
@@ -298,7 +303,7 @@ class ControlSession(
 
     private fun onPairReveal(st: PairState.Committed, msg: JSONObject, nowMs: Long): List<SessionAction> {
         val pcPub = Hex.decode32OrNull(msg.getString("pc_pub"))
-        if (!pairingWindow.isOpen(nowMs)) return abort()
+        if (!pairingWindow.isOwnedBy(this, nowMs)) return abort() // window ended or lock lost
         if (pcPub == null || !Crypto.eq(Crypto.commit(pcPub), st.pcCommit)) return abort()
         val shared = X25519.shared(st.phonePriv, pcPub)
         if (shared.all { it == 0.toByte() }) return abort() // low-order point: not contributory
@@ -309,7 +314,7 @@ class ControlSession(
 
     private fun onPairConfirm(st: PairState.Revealed, msg: JSONObject, nowMs: Long): List<SessionAction> {
         val mac = Hex.decode32OrNull(msg.getString("mac"))
-        if (!pairingWindow.isOpen(nowMs)) return abort()
+        if (!pairingWindow.isOwnedBy(this, nowMs)) return abort() // window ended or lock lost
         if (mac == null || !Crypto.eq(Crypto.confirmMac(st.confirmKey, "pc-confirm"), mac)) {
             pairingWindow.recordFailedConfirm()
             return abort()
