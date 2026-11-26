@@ -137,14 +137,19 @@ Open **phonecam** on the phone and grant **Camera** and **Notifications** when a
 
 To pair, tap **Pair new PC** (pairing mode lasts 2 minutes), run `phonecam pair` on the PC and type the 6-digit code it prints into the phone, then tap **Pair**. **Forget PC** removes the pairing.
 
-### Keeping the app alive on MIUI / HyperOS
+### Starting by itself after a reboot
 
-MIUI kills background apps aggressively. On the phone:
+The app starts itself when the phone boots, once a PC is paired. Android only lets a camera service use the camera if it was started while the app was on screen, so at boot the app opens an invisible screen for a moment (this needs **Display over other apps**).
 
-- Open the recent-apps view and lock **phonecam** (long-press its card → lock icon).
-- Settings → Apps → phonecam → **Autostart**: on.
-- Settings → Apps → phonecam → **Battery saver**: **No restrictions**.
-- After every phone reboot, open the app once (Android only lets a camera service start while the app is visible).
+Open phonecam once and work through **Start after reboot - one-time settings** on its main screen: each row has an **Open** button to the right settings page.
+
+- **Display over other apps**: on (checked by the app).
+- **Battery: no restrictions** (checked by the app).
+- On MIUI / HyperOS also (the app cannot read these, shown as `?`): **Autostart** on, **Display pop-up windows while running in the background** allowed, **Show on Lock screen** allowed. Locking phonecam in the recent-apps view (long-press its card → lock icon) also keeps MIUI from killing it.
+
+Then reboot the phone to test: without touching it, join a call on the PC. The main screen shows `Last boot: started automatically at HH:MM`. If the camera is still refused, the PC's test card says `Phone camera blocked - open phonecam on the phone once`; opening the app fixes it until the next reboot.
+
+Device Owner mode would make this sturdier but needs a factory reset; it is not supported yet.
 
 Headless ready mode over adb:
 
