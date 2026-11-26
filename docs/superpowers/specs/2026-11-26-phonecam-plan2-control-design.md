@@ -143,7 +143,10 @@ Systemd unit `packaging/systemd/phonecam.service` (user unit, `Restart=on-failur
   <PC name>", "Not paired".
 - **ControlServer**: TCP server on port **5005**, one authenticated controller at
   a time (a newly authenticated PC replaces the old session). Unauthenticated
-  connections are closed after 5 s of no valid `auth`/`pair_*`.
+  connections are closed after 5 s of no valid `auth`/`pair_*`, except a pairing
+  connection once the phone has sent `pair_pub`: a human reads and types the
+  code, so only the 2-minute pairing window bounds it (not the 5 s
+  unauthenticated or silence rules).
 - **NsdManager** advertises `_phonecam._tcp` on 5005 with TXT
   `{v=1, id=<phone_id>, name=<device model>}`; re-registers on network change.
 - **MainActivity**: state line (Ready / Streaming / Not paired / error), paired PC
@@ -188,7 +191,9 @@ match the code (each side fixes its key before seeing the other's):
    `{"t":"pair_ok","mac":HMAC(confirm_key,"phone-confirm")}`; PC verifies and saves
    `pairing.json`. Mismatch → PC sends `{"t":"pair_abort"}`.
 5. Phone limits pairing mode to 2 minutes and 3 failed confirms, then leaves
-   pairing mode. Pairing replaces any previous pairing (one PC per phone): on
+   pairing mode. From `pair_pub` until `pair_ok`/`pair_abort` the pairing
+   connection is exempt from the 5 s unauthenticated and silence timeouts; it is
+   closed when the pairing window ends. Pairing replaces any previous pairing (one PC per phone): on
    `pair_ok` the phone drops any existing controller session.
 6. While in pairing mode the phone accepts one pairing connection **alongside**
    an existing authenticated session; outside pairing mode `pair_start` →

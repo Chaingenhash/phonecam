@@ -9,7 +9,7 @@
 
 use std::io::BufReader;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 const SILENCE: Duration = Duration::from_secs(5);
 const UNAUTH_LIMIT: Duration = Duration::from_secs(5);
 const PAIRING_MODE: Duration = Duration::from_secs(120);
+const ORPHAN_STOP: Duration = Duration::from_secs(10);
 const MAX_FAILED_CONFIRMS: u32 = 3;
 
 /// Deliberate misbehaviour, to test the PC's defences.
@@ -51,6 +52,10 @@ pub struct FakePhoneConfig {
     /// Start already streaming (as if a previous controller had sent `start`).
     pub streaming: bool,
     pub tamper: Tamper,
+    /// How long pairing mode lasts (spec: 2 min).
+    pub pairing_window: Duration,
+    /// Camera stops after this long without an authenticated controller (spec: 10 s).
+    pub orphan_stop: Duration,
 }
 
 impl Default for FakePhoneConfig {
@@ -63,6 +68,8 @@ impl Default for FakePhoneConfig {
             pairing_mode: false,
             streaming: false,
             tamper: Tamper::None,
+            pairing_window: PAIRING_MODE,
+            orphan_stop: ORPHAN_STOP,
         }
     }
 }
@@ -90,6 +97,8 @@ struct State {
     silent: bool,
     conns: Vec<TcpStream>,
     controller: Option<Writer>,
+    /// When the phone last lost (or never had) an authenticated controller.
+    orphan_since: Option<Instant>,
     connections: u32,
 }
 
@@ -113,7 +122,9 @@ impl FakePhone {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake phone");
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
-            pairing_until: cfg.pairing_mode.then(|| Instant::now() + PAIRING_MODE),
+            pairing_until: cfg
+                .pairing_mode
+                .then(|| Instant::now() + cfg.pairing_window),
             streaming: cfg.streaming.then(|| (None, rand::random())),
             cfg,
             received: Vec::new(),
@@ -122,8 +133,28 @@ impl FakePhone {
             silent: false,
             conns: Vec::new(),
             controller: None,
+            orphan_since: Some(Instant::now()),
             connections: 0,
         }));
+        // Orphan timer: no authenticated controller for `orphan_stop` → camera off.
+        let weak: Weak<Mutex<State>> = Arc::downgrade(&state);
+        thread::spawn(move || {
+            while let Some(st) = weak.upgrade() {
+                {
+                    let mut s = st.lock().unwrap();
+                    if s.controller.is_some() {
+                        s.orphan_since = None;
+                    } else {
+                        let since = *s.orphan_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= s.cfg.orphan_stop {
+                            s.streaming = None;
+                        }
+                    }
+                }
+                drop(st);
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
         let st = state.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -255,7 +286,6 @@ enum Pair {
 
 fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(SILENCE));
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
     let nonce: [u8; 32] = rand::random();
     {
@@ -283,12 +313,27 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
         return;
     }
 
-    let opened = Instant::now();
+    let mut opened = Instant::now();
     let mut authed = false;
     let mut pair = Pair::Idle;
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     loop {
-        if !authed && opened.elapsed() > UNAUTH_LIMIT {
+        // A pairing in progress (after `pair_pub`) waits for a human to read and
+        // type the code: only the pairing window bounds it, not the 5 s rules.
+        let limit = if matches!(pair, Pair::Idle) {
+            let left = if authed {
+                SILENCE
+            } else {
+                UNAUTH_LIMIT.saturating_sub(opened.elapsed())
+            };
+            left.min(SILENCE)
+        } else {
+            let until = st.lock().unwrap().pairing_until;
+            until.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            })
+        };
+        if limit.is_zero() || stream.set_read_timeout(Some(limit)).is_err() {
             break;
         }
         let Ok(msg) = read_msg(&mut reader) else {
@@ -327,11 +372,15 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
                     authed = true;
                     // Register before replying so `send()` works as soon as
                     // the PC sees `auth_ok`.
-                    let streaming = {
+                    let (streaming, old) = {
                         let mut s = st.lock().unwrap();
-                        s.controller = Some(writer.clone());
-                        s.streaming
+                        let old = s.controller.replace(writer.clone());
+                        (s.streaming, old)
                     };
+                    // One controller at a time: the new PC replaces the old session.
+                    if let Some(old) = old {
+                        let _ = old.lock().unwrap().shutdown(Shutdown::Both);
+                    }
                     reply(Msg::AuthOk {
                         mac: hex::encode(mac),
                     }) && streaming.is_none_or(|(_, ssrc)| reply(started(ssrc)))
@@ -426,6 +475,8 @@ fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {
                     if tamper == Tamper::BadPairOkMac {
                         mac[0] ^= 1;
                     }
+                    // Back to an ordinary unauthenticated connection: a fresh 5 s.
+                    opened = Instant::now();
                     reply(Msg::PairOk {
                         mac: hex::encode(mac),
                     })

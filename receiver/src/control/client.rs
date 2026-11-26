@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::crypto::{auth_mac_pc, auth_mac_phone, verify, Key32};
 use super::proto::{read_msg, write_msg, Msg};
@@ -121,6 +121,29 @@ fn read_timed(r: &mut impl io::Read) -> io::Result<Msg> {
     })
 }
 
+/// Reads from a buffered socket, failing with `TimedOut` once `deadline` has
+/// passed. Before each underlying read the socket's read timeout is set to the
+/// time left, so a peer trickling bytes (or flooding ignorable frames) cannot
+/// stretch the handshake beyond the deadline.
+struct DeadlineReader<'a> {
+    inner: &'a mut BufReader<TcpStream>,
+    deadline: Instant,
+}
+
+impl io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake deadline passed",
+            ));
+        }
+        self.inner.get_ref().set_read_timeout(Some(left))?;
+        io::Read::read(self.inner, buf)
+    }
+}
+
 /// Connect to the phone at `addr`, authenticate as `pc_id` with `secret`, and
 /// start the reader and pinger threads.
 ///
@@ -128,7 +151,8 @@ fn read_timed(r: &mut impl io::Read) -> io::Result<Msg> {
 /// If the phone answers `auth_fail`, or its `auth_ok` MAC does not verify (a
 /// phone without the secret), `AuthRejected` is sent and the result is an
 /// error of kind `PermissionDenied`. Connection and handshake failures are
-/// plain errors with no event.
+/// plain errors with no event. The whole hello/auth exchange is bounded by one
+/// [`SILENCE_TIMEOUT`] deadline (the peer is untrusted until it authenticates).
 pub fn connect_session(
     addr: SocketAddr,
     pc_id: &str,
@@ -137,13 +161,18 @@ pub fn connect_session(
 ) -> io::Result<SessionHandle> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?.ip();
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream.try_clone()?;
 
-    let result = handshake(&mut reader, &mut writer, pc_id, secret);
+    let mut timed = DeadlineReader {
+        inner: &mut reader,
+        deadline: Instant::now() + SILENCE_TIMEOUT,
+    };
+    let result = handshake(&mut timed, &mut writer, pc_id, secret)
+        // From here on the reader's own silence rule applies.
+        .and_then(|()| stream.set_read_timeout(Some(SILENCE_TIMEOUT)));
     if let Err(e) = &result {
         let _ = stream.shutdown(Shutdown::Both);
         if e.kind() == io::ErrorKind::PermissionDenied {

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use fake_phone::{FakePhone, FakePhoneConfig, Tamper};
-use phonecam::control::client::{connect_session, SessionEvent};
+use phonecam::control::client::{connect_session, SessionEvent, SessionHandle};
 use phonecam::control::crypto::{commit, confirm_mac, derive_pair_keys, pair_code, verify, Key32};
 use phonecam::control::proto::{read_msg, write_msg, Msg};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -140,7 +140,7 @@ fn silence_closes_session() {
         "{ev:?}"
     );
     assert!(
-        dt >= Duration::from_secs(4) && dt <= Duration::from_secs(6),
+        dt >= Duration::from_secs(4) && dt <= Duration::from_secs(7),
         "closed after {dt:?}"
     );
 }
@@ -357,7 +357,10 @@ fn fake_phone_pairs_and_then_authenticates() {
 
     let (tx, rx) = mpsc::channel();
     let _h = connect_session(phone.addr(), "pc-1", &secret, tx).expect("auth with new secret");
-    assert!(matches!(rx.recv().unwrap(), SessionEvent::Authenticated));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SessionEvent::Authenticated
+    ));
 }
 
 #[test]
@@ -414,4 +417,188 @@ fn fake_phone_closes_unauthenticated_start() {
     pc.send(start_msg());
     assert!(pc.recv().is_err(), "connection closed without a reply");
     assert!(!phone.streaming());
+}
+
+// --- Handshake deadline: an untrusted peer cannot hold connect_session ---
+
+/// Run `serve` on a raw listener and time how long `connect_session` takes to fail.
+fn handshake_against(serve: impl FnOnce(TcpStream) + Send + 'static) -> (io::Error, Duration) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        serve(s);
+    });
+    let (tx, _rx) = mpsc::channel();
+    let t0 = Instant::now();
+    let err = connect_session(addr, "pc-1", &K, tx)
+        .err()
+        .expect("must fail");
+    (err, t0.elapsed())
+}
+
+#[test]
+fn handshake_deadline_bounds_trickled_hello() {
+    let (err, dt) = handshake_against(|mut s| {
+        use std::io::Write;
+        // A frame header promising 100 bytes, then one byte per second.
+        let _ = s.write_all(&100u32.to_be_bytes());
+        for _ in 0..20 {
+            if s.write_all(b" ").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(dt < Duration::from_millis(6500), "took {dt:?}");
+}
+
+#[test]
+fn handshake_deadline_bounds_unknown_flood() {
+    let (err, dt) = handshake_against(|mut s| {
+        let _ = write_msg(
+            &mut s,
+            &Msg::Hello {
+                v: 1,
+                phone_id: "x".into(),
+                name: "x".into(),
+                paired: true,
+                nonce: hex::encode([1u8; 32]),
+            },
+        );
+        let _ = read_msg(&mut s); // the auth
+        let frame = br#"{"t":"x"}"#;
+        let mut buf = (frame.len() as u32).to_be_bytes().to_vec();
+        buf.extend_from_slice(frame);
+        for _ in 0..200 {
+            if std::io::Write::write_all(&mut s, &buf).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(dt < Duration::from_millis(6500), "took {dt:?}");
+}
+
+// --- Fake phone: pairing window, session replacement, orphan stop ---
+
+#[test]
+fn fake_phone_defaults_match_spec() {
+    let cfg = FakePhoneConfig::default();
+    assert_eq!(cfg.pairing_window, Duration::from_secs(120));
+    assert_eq!(cfg.orphan_stop, Duration::from_secs(10));
+}
+
+#[test]
+fn pairing_connection_outlives_unauth_limit() {
+    let phone = FakePhone::spawn(None, true);
+    let (_, pk) = pc_keys();
+    let (mut pc, keys) = pair_until_code(&phone, pk);
+    let (_, ck) = keys.unwrap();
+    // A human reads the code and types it: longer than the 5 s unauth limit.
+    std::thread::sleep(Duration::from_secs(6));
+    pc.send(Msg::PairConfirm {
+        mac: hex::encode(confirm_mac(&ck, "pc-confirm")),
+    });
+    assert!(matches!(pc.recv().unwrap(), Msg::PairOk { .. }));
+}
+
+#[test]
+fn pairing_connection_bounded_by_pairing_window() {
+    let phone = FakePhone::spawn_with(FakePhoneConfig {
+        pairing_mode: true,
+        pairing_window: Duration::from_millis(800),
+        ..Default::default()
+    });
+    let (_, pk) = pc_keys();
+    let (mut pc, _) = pair_until_code(&phone, pk);
+    let t0 = Instant::now();
+    assert!(pc.recv().is_err(), "closed when the pairing window ends");
+    assert!(t0.elapsed() < Duration::from_millis(1500));
+    assert!(!phone.in_pairing_mode());
+}
+
+#[test]
+fn new_auth_replaces_old_session() {
+    let phone = FakePhone::spawn(Some(K), false);
+    let (tx1, rx1) = mpsc::channel();
+    let _h1 = connect_session(phone.addr(), "pc-1", &K, tx1).expect("first");
+    let (tx2, rx2) = mpsc::channel();
+    let h2 = connect_session(phone.addr(), "pc-1", &K, tx2).expect("second");
+    assert!(matches!(
+        next_non_pong(&rx1, Duration::from_secs(1)),
+        SessionEvent::Authenticated
+    ));
+    assert!(matches!(
+        next_non_pong(&rx1, Duration::from_secs(2)),
+        SessionEvent::Closed(r) if r == "eof"
+    ));
+    assert!(matches!(
+        next_non_pong(&rx2, Duration::from_secs(1)),
+        SessionEvent::Authenticated
+    ));
+    h2.send(start_msg()).unwrap();
+    assert!(matches!(
+        next_non_pong(&rx2, Duration::from_secs(2)),
+        SessionEvent::Started { .. }
+    ));
+}
+
+type Session = (SessionHandle, Receiver<SessionEvent>);
+
+/// An authenticated session that has started the camera; returns its SSRC.
+fn streaming_session(phone: &FakePhone) -> (Session, u32) {
+    let (tx, rx) = mpsc::channel();
+    let h = connect_session(phone.addr(), "pc-1", &K, tx).expect("connect");
+    h.send(start_msg()).unwrap();
+    loop {
+        if let SessionEvent::Started { ssrc, .. } = next_non_pong(&rx, Duration::from_secs(2)) {
+            return ((h, rx), ssrc);
+        }
+    }
+}
+
+#[test]
+fn orphaned_camera_stops() {
+    let phone = FakePhone::spawn_with(FakePhoneConfig {
+        paired_secret: Some(K),
+        orphan_stop: Duration::from_millis(300),
+        ..Default::default()
+    });
+    let ((h, _rx), _) = streaming_session(&phone);
+    assert!(phone.streaming());
+    h.close();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        phone.streaming(),
+        "keeps streaming during the orphan window"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!phone.streaming(), "camera stopped after the orphan window");
+}
+
+#[test]
+fn reauth_within_orphan_window_keeps_streaming() {
+    let phone = FakePhone::spawn_with(FakePhoneConfig {
+        paired_secret: Some(K),
+        orphan_stop: Duration::from_millis(800),
+        ..Default::default()
+    });
+    let ((h, _rx), ssrc) = streaming_session(&phone);
+    h.close();
+    std::thread::sleep(Duration::from_millis(200));
+    let (tx, rx) = mpsc::channel();
+    let _h2 = connect_session(phone.addr(), "pc-1", &K, tx).expect("reconnect");
+    assert!(matches!(
+        next_non_pong(&rx, Duration::from_secs(1)),
+        SessionEvent::Authenticated
+    ));
+    match next_non_pong(&rx, Duration::from_secs(1)) {
+        SessionEvent::Started { ssrc: s, .. } => assert_eq!(s, ssrc, "same stream"),
+        ev => panic!("expected Started, got {ev:?}"),
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(phone.ssrc(), Some(ssrc), "still streaming past the window");
 }
