@@ -81,3 +81,15 @@ Known contributors and levers (for Plan 3):
   must be checked against this restriction early.
 - Host firewall (ufw) blocks UDP 5004 by default — README documents the rule.
 - Host ffmpeg is broken (libbluray); tests use `v4l2-ctl`.
+
+## Deferred review items (from per-task and final reviews, not fixed in Plan 1)
+
+- Task 2: minor (deferred): O(n²) completion scan; multiple markers nondeterministic + `min_back` misnamed; same-SSRC ts discontinuity has no recovery; lost over-counted on cross-boundary reorder; FU-A continuation type unchecked; MSRV is_none_or w/o rust-version; test gaps (marker loss, whole-frame loss, duplicates, valid STAP-A).
+- Task 2: minor (deferred): drop_incomplete sets prev_end to highest held seq not marker_seq; reassemble() re-scans for marker instead of frame.marker_seq.
+- Task 3: minor (deferred): conversion tests only width 2 (no multi-pair / 2nd chroma row with uv_stride>w/2); short-plane panic contract undocumented; placeholder test weak.
+- Task 4: minor (deferred): corrupt-AU test uses junk w/o SPS (no damaged-IDR case); decoder error-concealed frames of right size returned Ok(true) (iBufferStatus only); rate limit untested; trailing blank line Cargo.toml.
+- Task 5: minor (deferred): no test for decoder-Err path; on_datagram sink-error path untested; sustained size-mismatch cadence test weak.
+- Task 6: minor (deferred): EINTR on recv after Ctrl-Z/fg exits process; S_FMT returned format not checked; width/height not validated (zero/odd/overflow); SO_RCVBUF not read back; decode-slower-than-fps can build backlog (check mean ms in Task 9); hw test can hang if ffmpeg gets no frame (no timeout); write() EINTR not retried.
+- Task 6: minor (deferred, final-review fix candidate): switch loopback_hw test reader from ffmpeg to v4l2-ctl (`--stream-mmap --stream-count=1 --stream-to=`) with a timeout.
+- Task 7: minor (deferred): AnnexB keeps extra trailing_zero_8bits; FU-A triple copy; mapIndexed side-effect seq; maxPayload<3 infinite loop (no require); manifest no icon/theme.
+- Task 8: minor (deferred): codec+HandlerThread leak on configure failure; host-resolve failure only logged; camera-thread exceptions uncaught (createCaptureSession/setRepeatingRequest); callback vs stop race (IllegalStateException); onFatal bare stopSelf() race; no-host path skips startForeground; start/stop on main thread (2s wait); MainActivity re-applies intent on recreation; AE fps range not validated.
