@@ -173,7 +173,7 @@ class CameraStreamer(
 
             override fun onError(device: CameraDevice, error: Int) {
                 device.close(); camera = null
-                fail("camera: error $error")
+                fail(CameraFailure.message(null, error, "error $error"))
             }
         })
     }

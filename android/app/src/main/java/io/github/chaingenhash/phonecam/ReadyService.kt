@@ -36,6 +36,7 @@ import io.github.chaingenhash.phonecam.stream.CameraStreamer
 import io.github.chaingenhash.phonecam.stream.PhoneClock
 import io.github.chaingenhash.phonecam.stream.StreamConfig
 import java.security.SecureRandom
+import io.github.chaingenhash.phonecam.stream.CameraFailure
 
 /**
  * Ready mode: a foreground service (type camera, started while the activity is
@@ -213,7 +214,8 @@ class ReadyService : Service() {
             ).also { it.start() }
         } catch (e: Exception) {
             Log.e(TAG, "ready: cannot start the camera", e)
-            cameraFailed(gen, "camera: ${e.message ?: e.javaClass.simpleName}")
+            val reason = (e as? android.hardware.camera2.CameraAccessException)?.reason
+            cameraFailed(gen, CameraFailure.message(reason, null, e.message ?: e.javaClass.simpleName))
         }
         updateStatus()
     }
@@ -238,6 +240,9 @@ class ReadyService : Service() {
     private fun cameraFailed(gen: Long, msg: String) {
         if (!tracker.failed(gen)) return
         Log.e(TAG, "ready: camera failed: $msg")
+        if (msg.startsWith(CameraFailure.BLOCKED_PREFIX)) {
+            Log.w(TAG, "ready: camera blocked by Android policy (app not started from the screen; check Display over other apps)")
+        }
         stopStreamer()
         cameraState = null
         server.controller()?.call { it.onCameraError(msg) }
