@@ -6,7 +6,7 @@ edition = "2021"
 rust-version = "1.88"
 
 [workspace]
-members = [".", "frameshare"]
+members = [".", "frameshare", "vcam"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -33,7 +33,10 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
     "Win32_System_SystemInformation",
 ] }

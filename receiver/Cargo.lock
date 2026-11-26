@@ -562,7 +562,17 @@ dependencies = [
  "subtle",
  "toml",
  "windows",
+ "windows-core",
  "x25519-dalek",
+]
+
+[[package]]
+name = "phonecam_vcam"
+version = "1.0.0"
+dependencies = [
+ "frameshare",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
