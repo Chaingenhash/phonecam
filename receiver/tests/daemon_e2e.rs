@@ -1001,6 +1001,40 @@ fn camera_blocked_banner_until_started() {
 }
 
 #[test]
+fn camera_blocked_retries_start_while_watched() {
+    let (mut c, t0) = connected("10.0.0.2:5005");
+    c.handle(DaemonInput::Usage(1), t0);
+    c.handle(
+        session(SessionEvent::PhoneError("camera_blocked: x".into())),
+        t0,
+    );
+    // No retry storm: nothing before the retry interval.
+    assert!(sends(&c.tick(t0 + s(5))).is_empty());
+    // The user opened the app meanwhile: the retry asks again.
+    assert_eq!(sends(&c.tick(t0 + s(10))), vec![start_msg()]);
+    assert_eq!(c.banner(), Banner::Starting);
+    // Blocked again: another retry later, not at once.
+    c.handle(
+        session(SessionEvent::PhoneError("camera_blocked: x".into())),
+        t0 + s(11),
+    );
+    assert!(sends(&c.tick(t0 + s(12))).is_empty());
+    assert_eq!(sends(&c.tick(t0 + s(21))), vec![start_msg()]);
+}
+
+#[test]
+fn camera_blocked_does_not_retry_without_consumer() {
+    let (mut c, t0) = connected("10.0.0.2:5005");
+    c.handle(DaemonInput::Usage(1), t0);
+    c.handle(
+        session(SessionEvent::PhoneError("camera_blocked: x".into())),
+        t0,
+    );
+    c.handle(DaemonInput::Usage(0), t0 + s(1));
+    assert!(sends(&c.tick(t0 + s(10))).is_empty());
+}
+
+#[test]
 fn other_phone_errors_keep_generic_banner() {
     let (mut c, t0) = connected("10.0.0.2:5005");
     c.handle(DaemonInput::Usage(1), t0);

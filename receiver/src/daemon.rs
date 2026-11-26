@@ -88,6 +88,8 @@ const PAIR_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Start of the phone's `error` text when Android refused the camera.
 pub const CAMERA_BLOCKED_PREFIX: &str = "camera_blocked:";
+/// How often a blocked camera is asked again while someone watches.
+const CAMERA_BLOCKED_RETRY: Duration = Duration::from_secs(10);
 
 pub struct DaemonConfig {
     pub width: u32,
@@ -203,6 +205,9 @@ pub struct DaemonCore {
     /// The phone error was Android refusing the camera (app not started from
     /// the screen); cleared with `phone_error`.
     camera_blocked: bool,
+    /// While `camera_blocked` and a consumer watches: when to ask again
+    /// (the user may have opened the app on the phone meanwhile).
+    blocked_retry_at: Option<Instant>,
     /// The banner last announced with [`Action::Banner`].
     banner_sent: Option<Banner>,
     /// When "latency sample out of range" was last logged.
@@ -253,6 +258,7 @@ impl DaemonCore {
             streamed_for_consumer: false,
             phone_error: false,
             camera_blocked: false,
+            blocked_retry_at: None,
             banner_sent: None,
             latency_warned: None,
             base: (base, base_us),
@@ -442,6 +448,7 @@ impl DaemonCore {
                 self.streaming = false;
                 self.phone_error = true;
                 self.camera_blocked = msg.starts_with(CAMERA_BLOCKED_PREFIX);
+                self.blocked_retry_at = self.camera_blocked.then(|| now + CAMERA_BLOCKED_RETRY);
             }
             SessionEvent::Pong {
                 pc_send_us,
@@ -538,6 +545,13 @@ impl DaemonCore {
         if self.allowed_until.is_some_and(|t| now >= t) {
             self.allowed_until = None;
             self.set_allowed(None, acts);
+        }
+        if self.camera_blocked
+            && self.od.consumer_active()
+            && self.blocked_retry_at.is_some_and(|t| now >= t)
+        {
+            self.blocked_retry_at = None;
+            self.od.on_manual_start();
         }
         if let Some(cmd) = self.od.poll(now) {
             acts.push(Action::Send(match cmd {
