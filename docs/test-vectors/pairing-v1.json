@@ -10,6 +10,7 @@
     "K = HKDF-SHA256(ikm = shared, salt = nonce, info = 'phonecam-v1 pair' ‖ pc_pub ‖ phone_pub), L = 64 bytes; secret = K[0..32], confirm_key = K[32..64]. The salt is the 32 raw bytes of hello.nonce.",
     "code = u32_be(HMAC-SHA256(confirm_key, 'code')[0..4]) mod 1000000, as 6 decimal digits zero-padded. u32_be reads those 4 bytes big-endian (unsigned).",
     "pc_confirm = HMAC-SHA256(confirm_key, 'pc-confirm'); phone_confirm = HMAC-SHA256(confirm_key, 'phone-confirm'). The messages are the ASCII bytes of the label.",
+    "Flow: the PC shows 'code'; the user types it on the phone, which compares it (constant time). On a match the phone sends pair_confirm{mac = phone_confirm}; the PC verifies it, saves, and replies pair_ok{mac = pc_confirm}, which the phone verifies before saving.",
     "mac_pc = HMAC-SHA256(secret, 'phonecam-v1 auth-pc' ‖ nonce ‖ pc_nonce); mac_phone = HMAC-SHA256(secret, 'phonecam-v1 auth-phone' ‖ pc_nonce ‖ nonce). nonce is the phone's hello.nonce, pc_nonce the PC's auth.pc_nonce.",
     "MACs received from the peer are compared in constant time."
   ],

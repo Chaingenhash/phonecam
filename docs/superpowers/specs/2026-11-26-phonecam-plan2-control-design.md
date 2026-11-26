@@ -1,7 +1,7 @@
 # phonecam Plan 2 — control channel, discovery, pairing, on-demand streaming — design
 
 Date: 2026-11-26
-Status: draft, awaiting approval
+Status: implemented (branch `feat/plan2-control`; this doc includes every ruling made during the build and the final-review pairing redesign)
 Parent spec: `docs/superpowers/specs/2026-11-25-phonecam-design.md` (still binding; this
 doc details the parts Plan 2 implements). Plan 1 results:
 `docs/findings/2026-11-pipewire-and-latency.md`.
@@ -29,8 +29,9 @@ spec's "smooth day-to-day use":
 2. PC daemon (`phonecam daemon`, systemd user service) that discovers the phone,
    connects, authenticates, and drives start/stop from v4l2loopback client-usage
    events with a grace period.
-3. One-time pairing with a 6-digit code shown on the phone and typed on the PC
-   (`phonecam pair`), resistant to passive sniffing and to a fake phone/PC.
+3. One-time pairing with a 6-digit code shown on the PC (`phonecam pair`) and
+   typed on the phone, resistant to passive sniffing, to a fake phone, and to a
+   rogue PC on the LAN.
 4. Clock sync over the control channel; per-frame capture→loopback latency
    computed on the PC.
 5. `phonecam status` CLI showing connection/stream state, latency, loss, phone
@@ -87,9 +88,10 @@ message rate. (b) Binary/protobuf — smaller, more tooling, no benefit at a few
 messages per second. (c) WebSocket — adds an HTTP layer for nothing.
 
 **Pairing.** (a) **X25519 key exchange + 6-digit confirmation code (chosen)** —
-the code is derived from the exchange transcript; the phone shows it, the user
-types it on the PC; a passive sniffer cannot derive the secret, an active MITM
-must guess the code (1 in 10⁶, attempts rate-limited). (b) Phone shows a random
+the code is derived from the exchange transcript; the PC shows it, the user
+types it on the phone, which compares (see "Pairing" for why this direction);
+a passive sniffer cannot derive the secret, an active MITM must guess the code
+(1 in 10⁶, attempts rate-limited). (b) Phone shows a random
 code, PC proves knowledge, phone sends the secret — simpler but a LAN sniffer
 during pairing gets the secret (violates an anti-goal). (c) QR code scanned by…
 the PC has no camera pointed at the phone — no.
@@ -123,16 +125,21 @@ PHONE (app)                                          PC (phonecam daemon, system
 
 The receiver binary becomes **`phonecam`** with subcommands (Claude's call; one
 binary keeps packaging simple):
-- `phonecam daemon [--device /dev/video10] [--width 1280] [--height 720] [--port 5004] [--watch-usage-log]`
+- `phonecam daemon [--device /dev/video10] [--width 1280] [--height 720] [--port 5004] [--watch-usage]`
   — everything Plan 1's `phonecam-receiver` did, plus discovery/control/on-demand.
-- `phonecam pair` — interactive pairing.
+  `--watch-usage` logs every client-usage event at info level (Plan 1's flag name).
+- `phonecam pair [--phone ID]` — interactive pairing (prints the code to type on the phone).
 - `phonecam status [--json]` — query the running daemon.
 - `phonecam forget` — delete the pairing.
+- `phonecam start` — clear the "no auto-restart after an error stop" block (see
+  Thermal). It never starts streaming without a consumer.
 
 Config: `~/.config/phonecam/config.toml` (optional; output size, grace period,
 `phone = "192.168.1.83"` discovery override, `control_port`). Pairing state:
 `~/.config/phonecam/pairing.json`, mode 0600 — `{phone_id, phone_name, secret_b64}`.
-Systemd unit `packaging/systemd/phonecam.service` (user unit, `Restart=on-failure`).
+Systemd unit `packaging/systemd/phonecam.service` (user unit, `Restart=on-failure`,
+`RestartSec=5`, `StartLimitIntervalSec=60` / `StartLimitBurst=5`). The daemon
+exits (so systemd restarts it) when its video or control thread ends.
 
 ### Phone app changes
 
@@ -142,16 +149,30 @@ Systemd unit `packaging/systemd/phonecam.service` (user unit, `Restart=on-failur
   opens the app once). Notification text reflects state: "Ready", "Streaming to
   <PC name>", "Not paired".
 - **ControlServer**: TCP server on port **5005**, one authenticated controller at
-  a time (a newly authenticated PC replaces the old session). Unauthenticated
-  connections are closed after 5 s of no valid `auth`/`pair_*`, except a pairing
-  connection once the phone has sent `pair_pub`: a human reads and types the
-  code, so only the 2-minute pairing window bounds it (not the 5 s
-  unauthenticated or silence rules).
+  a time (a newly authenticated PC replaces the old session; the old connection
+  is closed *before* the new `auth_ok` is sent). Unauthenticated connections are
+  closed 5 s after they open (the deadline is enforced on every socket read, so
+  trickling bytes does not extend it), except a pairing connection once the
+  phone has sent `pair_pub`: a human types the code, so only the 2-minute
+  pairing window bounds it (not the 5 s unauthenticated or silence rules).
+  Admission: at most **4** unauthenticated connections per source IP; at
+  **16** connections the oldest unauthenticated, non-pairing one is evicted (a
+  LAN flood cannot lock the real PC out). Sessions read the stored pairing when
+  a PC authenticates (not when the connection opened), so a pairing saved or
+  forgotten meanwhile applies at once.
+- **Frame parser hardening**: besides the 64 KiB limit, a frame with more than
+  **128** opening brackets (`{`/`[`, counted anywhere, strings included) is
+  rejected before parsing — Android's `org.json` recurses and an unauthenticated
+  deeply nested frame would otherwise crash the app. Legitimate v1 frames have
+  ≤ 65.
 - **NsdManager** advertises `_phonecam._tcp` on 5005 with TXT
   `{v=1, id=<phone_id>, name=<device model>}`; re-registers on network change.
 - **MainActivity**: state line (Ready / Streaming / Not paired / error), paired PC
-  name, buttons **Pair new PC** (enters pairing mode, shows the 6-digit code large)
-  and **Forget PC**. The 720p/1080p toggle is removed: resolution is the PC's
+  name, buttons **Pair new PC** (enters pairing mode for 2 min; once a PC runs
+  `phonecam pair`, shows "Code from <PC name>", a 6-digit field and a **Pair**
+  button; a wrong code says how many of the 3 attempts are used) and
+  **Forget PC**. The app disables Android Auto Backup (`allowBackup="false"`) so
+  the pairing secret never leaves the device. The 720p/1080p toggle is removed: resolution is the PC's
   choice in `start` (Claude's call). Manual-IP streaming and its
   intent extras are removed; adb extras become `--ez ready true` (start
   ReadyService) and `--ez quit true` (stop it) for testing.
@@ -174,39 +195,70 @@ integers in microseconds.
   PC verifies (defeats a fake phone). On failure → `{"t":"auth_fail"}` + close.
 - Wrong `pc_id` for the stored pairing → `auth_fail`.
 
-**Pairing (`phonecam pair`; phone must be in pairing mode — Pair button):**
+**Pairing (`phonecam pair`; phone must be in pairing mode — Pair new PC):**
 Commit-then-reveal, so an active man-in-the-middle cannot grind keys offline to
-match the code (each side fixes its key before seeing the other's):
+match the code (each side fixes its key before seeing the other's). The **PC
+shows** the code and the user **types it on the phone**, which compares:
 1. PC → `{"t":"pair_start","pc_id":…,"pc_name":<hostname>,"pc_commit":SHA-256("phonecam-v1 commit" ‖ pc_pub)}`
 2. phone → `{"t":"pair_pub","phone_pub":<X25519 pub hex>}`
 3. PC → `{"t":"pair_reveal","pc_pub":<hex>}`; phone checks it against `pc_commit`
    (mismatch → `pair_abort` + close). Both compute
-   `shared = X25519(…)`, `K = HKDF-SHA256(shared, salt = nonce, info = "phonecam-v1 pair" ‖ pc_pub ‖ phone_pub)` → 64 bytes:
+   `shared = X25519(…)` (all-zero shared secret — a low-order point — →
+   `pair_abort` on either side), `K = HKDF-SHA256(shared, salt = nonce, info = "phonecam-v1 pair" ‖ pc_pub ‖ phone_pub)` → 64 bytes:
    first 32 = `secret`, rest = `confirm_key`.
    `code = (u32_be(HMAC-SHA256(confirm_key, "code")[0..4]) mod 1 000 000)`, zero-padded to 6 digits.
-   Phone displays `code`.
-4. User types the code into `phonecam pair`; PC computes its own and compares
-   locally. Match → PC → `{"t":"pair_confirm","mac":HMAC(confirm_key,"pc-confirm")}`;
-   phone verifies → stores `{pc_id, pc_name, secret}`, replies
-   `{"t":"pair_ok","mac":HMAC(confirm_key,"phone-confirm")}`; PC verifies and saves
-   `pairing.json`. Mismatch → PC sends `{"t":"pair_abort"}`.
-5. Phone limits pairing mode to 2 minutes and 3 failed confirms, then leaves
-   pairing mode. From `pair_pub` until `pair_ok`/`pair_abort` the pairing
+4. The daemon hands the code to `phonecam pair`, which prints
+   "Enter this code on the phone: NNNNNN" and waits (no silence timeout; the
+   phone's 2-minute window bounds it). The phone shows a code field labelled
+   "Code from <pc_name>" (sanitised) with a **Pair** button.
+5. The user types the code on the phone; the phone compares it with its own in
+   constant time. Mismatch → counted as a failed confirmation; the user may
+   retype without reconnecting; the 3rd failure → `{"t":"pair_abort"}`, close,
+   and pairing mode ends. Match → phone →
+   `{"t":"pair_confirm","mac":HMAC(confirm_key,"phone-confirm")}`.
+6. PC verifies the MAC (constant time; bad → `pair_abort`, nothing saved),
+   **saves** `pairing.json`, then → `{"t":"pair_ok","mac":HMAC(confirm_key,"pc-confirm")}`.
+   Phone verifies (bad → `pair_abort`, counted as a failed confirmation, nothing
+   saved), stores `{pc_id, pc_name, secret}`, hides the code field, and treats
+   the connection as an ordinary unauthenticated one again (fresh 5 s). The CLI
+   prints "Paired with <phone name>". A `pair_ok` before the code was typed, or
+   a `pair_confirm` sent by the PC, is out of place → close.
+7. Pairing mode lasts 2 minutes and ends early after 3 failed confirmations or a
+   successful pairing. From `pair_pub` until `pair_ok`/`pair_abort` the pairing
    connection is exempt from the 5 s unauthenticated and silence timeouts; it is
-   closed when the pairing window ends. Pairing replaces any previous pairing (one PC per phone): on
-   `pair_ok` the phone drops any existing controller session.
-6. While in pairing mode the phone accepts one pairing connection **alongside**
-   an existing authenticated session; outside pairing mode `pair_start` →
-   `{"t":"pair_refused"}` + close.
+   closed when the pairing window ends. Pairing replaces any previous pairing (one
+   PC per phone): on success the phone drops every other connection (old secret),
+   including the controller, and **stops the camera at once** (no 10 s orphan
+   grace: the old controller is no longer trusted).
+8. **One pairing connection per window**: the first `pair_start` locks the window
+   to that connection until it ends; any other `pair_start` (or any `pair_start`
+   outside pairing mode) → `{"t":"pair_refused"}` + close. Reopening pairing mode
+   clears the lock. The pairing connection may run alongside an authenticated
+   session. Only the lock holder's `pair_reveal`/code entry/`pair_ok` proceed.
+
+*Why this direction.* The phone is the device that ends up trusting a PC, so the
+phone must be the one checking the human-carried code. A rogue LAN client running
+the protocol always holds its own `confirm_key`, so a phone that only verified
+`pair_confirm`'s MAC (the first draft, where the phone showed the code and the PC
+compared) could be paired without any human during the window. Now a phone sends
+`pair_confirm` only after the user typed the code shown by *their own* PC; a rogue
+PC's transcript yields a different code (1 in 10⁶ chance per attempt, 3 attempts),
+and a MITM cannot make both legs' codes equal because commit-then-reveal stops it
+grinding keys. The PC in turn only saves after a `pair_confirm` MAC it verified,
+which a fake phone cannot produce without the same transcript.
 
 **Who runs pairing (PC).** The daemon owns the phone connection. `phonecam pair`
-is a thin client of the daemon's unix socket: it asks the daemon to pair
-(`pair` command → daemon lists discovered phones if several, runs the exchange,
-returns the code prompt), sends the typed code (`pair_code`), and the daemon
-writes `pairing.json` and switches to authenticating with it — no restart.
-An **unpaired daemon** still browses mDNS and writes placeholders, but does not
-connect to any phone until paired. `phonecam forget` → daemon drops the session
-and deletes `pairing.json`. If the daemon isn't running, `phonecam pair` says so.
+is a thin client of the daemon's unix socket: it sends `pair` (the daemon lists
+discovered phones if several and none was chosen with `--phone`; otherwise it runs
+the exchange on a worker thread). The daemon answers `show_code{code}` (an interim
+reply), then on the same connection the final `paired{phone_name}` or
+`error{msg}`. The daemon saves `pairing.json` (on its control thread, before
+`pair_ok` goes out) and switches to authenticating with it — no restart. One
+pairing at a time; it is cancelled (→ `pair_abort`) if the CLI disconnects
+(Ctrl-C), on `phonecam forget`, or after 125 s. An **unpaired daemon** still
+browses mDNS and writes placeholders, but does not connect to any phone until
+paired. `phonecam forget` → daemon drops the session and deletes
+`pairing.json`. If the daemon isn't running, `phonecam pair` says so.
 
 **After authentication:**
 
@@ -216,7 +268,7 @@ and deletes `pairing.json`. If the daemon isn't running, `phonecam pair` says so
 | PC→ | `{"t":"stop"}` | close camera, back to ready |
 | PC→ | `{"t":"ping","pc_us":…}` | every 1 s |
 | →PC | `{"t":"pong","pc_us":…,"phone_us":…}` | `phone_us` in the camera timestamp clock domain |
-| →PC | `{"t":"started","ssrc":…,"clock":"realtime"\|"monotonic"}` | camera running |
+| →PC | `{"t":"started","ssrc":…,"clock":"realtime"\|"monotonic"}` | camera running; also sent right after `auth_ok` if the camera is still running (≤ 10 s keep-alive window) |
 | →PC | `{"t":"stopped","reason":"requested"\|"error"\|"thermal"}` | camera closed |
 | →PC | `{"t":"error","msg":…}` | encoder/camera failure (also implies stopped) |
 | →PC | `{"t":"stats","fps":…,"kbps":…,"dropped_aus":…,"battery_c":…}` | every 2 s while streaming |
@@ -225,14 +277,24 @@ and deletes `pairing.json`. If the daemon isn't running, `phonecam pair` says so
 the Plan 2 phone never sends it. The PC rule is defined now: after any
 `stopped` with reason ≠ `requested` (error or thermal), the PC does **not**
 auto-restart; it waits for the next consumer 0→1 transition (or a manual
-`phonecam start`, a status-socket command) — prevents start/fail loops.
+`phonecam start`, a status-socket command, which only clears this block — it
+never starts streaming without a consumer) — prevents start/fail loops.
 
 **Control connection lost while streaming.** The phone keeps the camera and the
 RTP stream (to the same authenticated IP) running for up to **10 s**; if the same
 PC re-authenticates within that window and sends `start` with the same
 parameters, it is a no-op and video never stopped. After 10 s without an
 authenticated controller the phone stops the camera. (Fast recovery from WiFi
-blips; video still only goes to an IP that authenticated.)
+blips; video still only goes to an IP that authenticated.) Video goes only to the
+current controller: a PC that authenticates from a **different IP** stops a
+running camera immediately (it sends `start` if it wants video), a `start` from a
+connection that is no longer the controller is dropped, and a new pairing stops
+the camera with no orphan grace.
+
+**Started after auth.** After `auth_ok`, if the camera is still running, the
+phone sends `started{ssrc,clock}` at once; the daemon treats every `started` as
+"phone streaming" (new SSRC → RTP clock re-anchored). This closes the gap where
+the phone streams but a reconnected daemon thinks it is idle.
 
 `start` while streaming with the same parameters is a no-op; with different
 parameters → restart (new SSRC). Unknown `"t"` values are ignored (forward
@@ -285,8 +347,20 @@ latency:  p50 78 ms  p95 104 ms  max 131 ms   (capture → /dev/video10)
 network:  loss 0.0%  frames dropped 0  phone send-queue drops 0
 phone:    30.0 fps  4012 kbps  battery 31 °C
 ```
-(Consumer process name only if cheaply available; builder's call.)
-Status IPC: unix socket `$XDG_RUNTIME_DIR/phonecam.sock`, request `status` → JSON.
+(Consumer process name not shown.) If the daemon's usage watcher dies, the
+consumer line reads "unknown (usage events unavailable; on-demand start/stop is
+off — restart the daemon)" instead of a stale state.
+
+Status IPC: unix socket, line-delimited JSON (`status`, `pair`, `forget`,
+`start`; one reply per request except `pair`, see above), mode 0600, bound with
+umask 077. Path: `$XDG_RUNTIME_DIR/phonecam.sock`; if unset,
+`/run/user/$UID/phonecam.sock` only when that directory exists, is owned by us
+and is mode 0700; otherwise the commands refuse with a clear error — never a
+shared directory such as `/tmp`, where another user could plant the socket. The
+daemon replaces an existing file only if it is our own socket and nothing
+answers on it. Clients check the daemon's uid with `SO_PEERCRED` before sending
+anything (a planted socket could otherwise hand the user a code of its own to
+type into the phone).
 
 ## Risks
 
@@ -336,20 +410,27 @@ Status IPC: unix socket `$XDG_RUNTIME_DIR/phonecam.sock`, request `status` → J
 - Plan 2 scope and outline as presented on 2026-11-26 (approved: "continue").
 - (From parent spec) phone is the control server; LAN only; pairing-code security;
   no video encryption in v1.
+- Pairing direction (final review, 2026-11-26): the PC shows the code, the user
+  types it on the phone, the phone compares — so the code authenticates the PC to
+  the phone, not only the phone to the PC.
 
 ## Calls made by Claude (user can override)
 
 - Single `phonecam` binary with subcommands; systemd user unit.
 - Control port 5005; JSON length-prefixed framing; ping 1 s / timeout 5 s.
-- X25519 + HKDF + 6-digit confirmation code; pairing mode 2 min / 3 attempts.
+- X25519 + HKDF + 6-digit confirmation code; pairing mode 2 min / 3 attempts;
+  one pairing connection per window.
 - Pairing via commit-then-reveal (fixes an offline code-grinding MITM in the first draft); pairing run by the daemon, `phonecam pair` is a socket client; unpaired daemon doesn't connect.
 - No auto-restart after an error/thermal stop until the next consumer 0→1; `thermal` reserved (Plan 5).
-- Phone keeps streaming ≤10 s after losing the control connection.
+- Phone keeps streaming ≤10 s after losing the control connection (same IP only;
+  a new controller from another IP or a new pairing stops it at once).
+- Unauthenticated admission caps: 4 per IP, 16 total with eviction of the oldest
+  unauthenticated non-pairing connection.
 - Grace period 10 s; immediate start on usage 0→1; start on reconnect if active.
 - Manual-IP mode and the resolution toggle removed from the phone UI; resolution
   comes from the PC's `start`.
 - Pairing secret in app-private prefs and `~/.config/phonecam/pairing.json` (0600).
-- Status over a unix socket.
+- Status over a unix socket (path rule and `SO_PEERCRED` check above).
 
 ## Left to the builder
 

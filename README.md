@@ -49,16 +49,17 @@ The daemon runs in the background: it finds the paired phone on the network (mDN
 
 Once per phone/PC pair:
 
-1. Open **phonecam** on the phone and tap **Pair new PC**. The phone shows a 6-digit code (pairing mode lasts 2 minutes).
-2. On the PC run `phonecam pair`. The daemon contacts the phone and asks for the code:
+1. Open **phonecam** on the phone and tap **Pair new PC** (pairing mode lasts 2 minutes).
+2. On the PC run `phonecam pair`. The daemon contacts the phone and prints a code:
    ```
-   Enter the 6-digit code shown on the phone: 123456
-   Paired with Redmi Note 11.
+   Enter this code on the phone: 123456
+   Waiting for the phone… (Ctrl-C cancels)
    ```
-   If several phones are in pairing mode, `phonecam pair` lists them; run it again with `--phone <ID>`.
-3. Done: the daemon switches to the new pairing at once (no restart).
+   If more than one phone is found on the network, `phonecam pair` lists them all; run it again with `--phone <ID>`.
+3. The phone now shows **Code from <your PC>** with a 6-digit field: type the code from the terminal and tap **Pair**. The terminal prints `Paired with Redmi Note 11.`
+4. Done: the daemon switches to the new pairing at once (no restart).
 
-A wrong code aborts the pairing; start again from step 1. `phonecam forget` deletes the pairing (`~/.config/phonecam/pairing.json`).
+The phone checks the code, so only the PC whose code you typed gets paired. A wrong code can be retyped; the third wrong code ends pairing mode (start again from step 1). `phonecam forget` deletes the pairing (`~/.config/phonecam/pairing.json`).
 
 ### Commands
 
@@ -68,7 +69,7 @@ A wrong code aborts the pairing; start again from step 1. `phonecam forget` dele
 | `phonecam pair [--phone ID]` | pair with a phone |
 | `phonecam status [--json]` | phone, connection, consumer, latency, loss, phone stats |
 | `phonecam forget` | forget the paired phone |
-| `phonecam start` | ask the phone to stream now (after it stopped on an error) |
+| `phonecam start` | allow streaming again after the phone stopped on an error (it streams as soon as an application uses the camera) |
 
 The client commands talk to the daemon over `$XDG_RUNTIME_DIR/phonecam.sock` (or `/run/user/$UID/phonecam.sock` when `XDG_RUNTIME_DIR` is unset; there is no `/tmp` fallback) and only to a daemon running as your own user; if the daemon is not running they say so (`systemctl --user start phonecam`).
 
@@ -126,7 +127,16 @@ On MIUI/HyperOS phones an "Install via USB" prompt appears on the phone: tap **I
 
 Open **phonecam** on the phone and grant **Camera** and **Notifications** when asked. The app enters ready mode: a foreground service listens for the PC on TCP port 5005 and advertises itself over mDNS (`_phonecam._tcp`); the camera stays closed until the paired PC asks for video. A notification shows the state: "Not paired", "Ready" or "Streaming to <PC>". Open the app once after every phone reboot (Android only lets a camera service start while the app is visible).
 
-To pair, tap **Pair new PC** (pairing mode lasts 2 minutes), run `phonecam pair` on the PC and type the 6-digit code the phone shows. **Forget PC** removes the pairing.
+To pair, tap **Pair new PC** (pairing mode lasts 2 minutes), run `phonecam pair` on the PC and type the 6-digit code it prints into the phone, then tap **Pair**. **Forget PC** removes the pairing.
+
+### Keeping the app alive on MIUI / HyperOS
+
+MIUI kills background apps aggressively. On the phone:
+
+- Open the recent-apps view and lock **phonecam** (long-press its card → lock icon).
+- Settings → Apps → phonecam → **Autostart**: on.
+- Settings → Apps → phonecam → **Battery saver**: **No restrictions**.
+- After every phone reboot, open the app once (Android only lets a camera service start while the app is visible).
 
 Headless ready mode over adb:
 
