@@ -92,7 +92,15 @@ height = 720
 grace_s = 10            # keep streaming this long after the last consumer
 phone = "192.168.1.83"  # skip mDNS and connect here ("ip" or "ip:port")
 control_port = 5005     # port used with a bare `phone = "ip"`
+bitrate = 4000000       # bps asked of the phone's encoder (100000..50000000)
+
+[camera]                # image quality; every key optional (phone default in brackets)
+edge = "hq"             # sharpening: off | fast | hq            [hq]
+noise_reduction = "minimal"  # off | fast | hq | minimal        [minimal]
+sharpness = 4           # 0..6, Qualcomm phones only (ignored elsewhere) [4]
 ```
+
+The phone skips any camera setting its camera does not support. Unknown keys in `[camera]` stop the daemon with an error, so typos don't go unnoticed.
 
 If the phone is never found (mDNS blocked by the network or the firewall), set `phone` to its IP address. Restart the daemon after editing.
 

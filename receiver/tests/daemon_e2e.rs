@@ -13,7 +13,7 @@ use phonecam::card::Banner;
 use phonecam::control::client::SessionEvent;
 use phonecam::control::crypto::Key32;
 use phonecam::control::pairing::Pairing;
-use phonecam::control::proto::Msg;
+use phonecam::control::proto::{CameraSettings, EdgeMode, Msg};
 use phonecam::daemon::{self, Action, DaemonConfig, DaemonCore, DaemonInput};
 use phonecam::discovery::PhoneEndpoint;
 use phonecam::packetize::packetize;
@@ -46,6 +46,7 @@ fn cfg() -> DaemonConfig {
         pairing_path: PathBuf::from("/nonexistent/pairing.json"),
         bind: "0.0.0.0".parse().unwrap(),
         log_usage: false,
+        camera: None,
     }
 }
 
@@ -164,6 +165,31 @@ fn usage_triggers_start_and_grace_stop() {
         t0 + s(16),
     );
     assert!(!status(&c).streaming);
+}
+
+#[test]
+fn start_carries_camera_settings() {
+    let cam = CameraSettings {
+        edge: Some(EdgeMode::Hq),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let config = DaemonConfig {
+        camera: Some(cam),
+        ..cfg()
+    };
+    let mut c = DaemonCore::with_clock(config, Some(pairing()), t0, BASE_US);
+    let a = "192.168.1.83:5005";
+    let mut acts = c.handle(DaemonInput::Endpoint(endpoint(PHONE_ID, a)), t0);
+    acts.extend(c.tick(t0));
+    assert_eq!(connects(&acts), vec![addr(a)]);
+    c.handle(session(SessionEvent::Authenticated), t0);
+
+    let sent = sends(&c.handle(DaemonInput::Usage(1), t0 + s(1)));
+    assert!(
+        matches!(sent.as_slice(), [Msg::Start { camera: Some(got), .. }] if *got == cam),
+        "{sent:?}"
+    );
 }
 
 #[test]

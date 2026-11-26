@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 use phonecam::cli;
 use phonecam::config::{config_path, load_config, pairing_path, Config};
+use phonecam::control::proto::CameraSettings;
 use phonecam::daemon::{self, DaemonConfig};
 use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
 
@@ -19,6 +20,7 @@ const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_FPS: u32 = 30;
 const DEFAULT_BITRATE: u32 = 4_000_000;
 const DEFAULT_GRACE_S: u64 = 10;
+const BITRATE_RANGE: std::ops::RangeInclusive<u32> = 100_000..=50_000_000;
 
 #[derive(Parser)]
 #[command(version, about = "Use a phone as a webcam")]
@@ -98,12 +100,29 @@ fn daemon_config(
             .map(|v| check_dimension(v).map_err(|e| anyhow::anyhow!("config {key}: {e}")))
             .unwrap_or(Ok(default)),
     };
+    let bitrate = config.bitrate.unwrap_or(DEFAULT_BITRATE);
+    if !BITRATE_RANGE.contains(&bitrate) {
+        anyhow::bail!(
+            "config bitrate: must be between {} and {} bps, got {bitrate}",
+            BITRATE_RANGE.start(),
+            BITRATE_RANGE.end()
+        );
+    }
+    if let Some(v) = config.camera.and_then(|c| c.sharpness) {
+        if v > CameraSettings::MAX_SHARPNESS {
+            anyhow::bail!(
+                "config camera.sharpness: must be 0..={}, got {v}",
+                CameraSettings::MAX_SHARPNESS
+            );
+        }
+    }
     Ok(DaemonConfig {
         width: dim(args.width, config.width, "width", DEFAULT_WIDTH)?,
         height: dim(args.height, config.height, "height", DEFAULT_HEIGHT)?,
         fps: DEFAULT_FPS,
-        bitrate: DEFAULT_BITRATE,
+        bitrate,
         udp_port: args.port,
+        camera: config.camera.filter(|c| !c.is_empty()),
         grace: Duration::from_secs(config.grace_s.unwrap_or(DEFAULT_GRACE_S)),
         phone_override: config.phone_addr()?,
         pairing_path: pairing_path.to_path_buf(),
@@ -230,6 +249,61 @@ mod tests {
         assert_eq!(c.phone_override, None);
         assert_eq!(c.pairing_path, Path::new("/p.json"));
         assert!(!c.log_usage);
+        assert_eq!(c.camera, None);
+    }
+
+    #[test]
+    fn daemon_config_camera_and_bitrate() {
+        let file = Config {
+            bitrate: Some(8_000_000),
+            camera: Some(CameraSettings {
+                sharpness: Some(5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let c = daemon_config(&args(&[]), &file, Path::new("/p.json")).unwrap();
+        assert_eq!(c.bitrate, 8_000_000);
+        assert_eq!(c.camera.unwrap().sharpness, Some(5));
+    }
+
+    #[test]
+    fn daemon_config_rejects_bad_camera_values() {
+        let sharp = Config {
+            camera: Some(CameraSettings {
+                sharpness: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Err(e) = daemon_config(&args(&[]), &sharp, Path::new("/p.json")) else {
+            panic!("sharpness 7 accepted");
+        };
+        assert!(format!("{e:#}").contains("sharpness"), "{e:#}");
+        for br in [0, 99_999, 50_000_001] {
+            let c = Config {
+                bitrate: Some(br),
+                ..Default::default()
+            };
+            assert!(
+                daemon_config(&args(&[]), &c, Path::new("/p.json")).is_err(),
+                "{br}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_camera_empty_sends_nothing() {
+        let c = Config {
+            camera: Some(CameraSettings::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            daemon_config(&args(&[]), &c, Path::new("/p.json"))
+                .unwrap()
+                .camera,
+            None
+        );
     }
 
     #[test]
@@ -240,6 +314,7 @@ mod tests {
             grace_s: Some(3),
             phone: Some("10.0.0.2".into()),
             control_port: None,
+            ..Default::default()
         };
         let c = daemon_config(
             &args(&["--width", "640", "--watch-usage"]),

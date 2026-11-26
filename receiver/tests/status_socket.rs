@@ -380,6 +380,7 @@ fn daemon_cfg(phone: &FakePhone, pairing_path: PathBuf) -> DaemonConfig {
         pairing_path,
         bind: "127.0.0.1".parse().unwrap(),
         log_usage: false,
+        camera: None,
     }
 }
 

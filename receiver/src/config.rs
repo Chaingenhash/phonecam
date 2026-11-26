@@ -6,6 +6,12 @@
 //! grace_s = 10          # keep streaming this long after the last consumer
 //! phone = "192.168.1.83"   # skip mDNS; "ip" or "ip:port"
 //! control_port = 5005   # port used with a bare `phone = "ip"`
+//! bitrate = 4000000     # bps asked of the phone's encoder
+//!
+//! [camera]              # image quality; each key optional (phone default)
+//! edge = "hq"           # off | fast | hq
+//! noise_reduction = "minimal"  # off | fast | hq | minimal
+//! sharpness = 4         # 0..=6 (Qualcomm phones only)
 //! ```
 
 use std::io;
@@ -14,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use serde::Deserialize;
+
+use crate::control::proto::CameraSettings;
 
 /// The phone's control port (TCP).
 pub const DEFAULT_CONTROL_PORT: u16 = 5005;
@@ -25,6 +33,9 @@ pub struct Config {
     pub grace_s: Option<u64>,
     pub phone: Option<String>,
     pub control_port: Option<u16>,
+    pub bitrate: Option<u32>,
+    /// Unknown keys inside `[camera]` are errors (typos would otherwise be silent).
+    pub camera: Option<CameraSettings>,
 }
 
 impl Config {
@@ -77,6 +88,7 @@ pub fn pairing_path() -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::proto::{EdgeMode, NoiseReduction};
     use std::net::SocketAddr;
 
     fn tmp(name: &str) -> PathBuf {
@@ -113,6 +125,38 @@ mod tests {
         assert_eq!(c.grace_s, Some(3));
         assert_eq!(c.phone.as_deref(), Some("192.168.1.83"));
         assert_eq!(c.control_port, Some(6000));
+    }
+
+    #[test]
+    fn config_parses_camera_and_bitrate() {
+        let p = tmp("cam").join("config.toml");
+        std::fs::write(
+            &p,
+            "bitrate = 8000000\n[camera]\nedge = \"hq\"\nnoise_reduction = \"minimal\"\nsharpness = 4\n",
+        )
+        .unwrap();
+        let c = load_config(&p).unwrap();
+        assert_eq!(c.bitrate, Some(8_000_000));
+        assert_eq!(
+            c.camera,
+            Some(CameraSettings {
+                edge: Some(EdgeMode::Hq),
+                noise_reduction: Some(NoiseReduction::Minimal),
+                sharpness: Some(4),
+            })
+        );
+    }
+
+    #[test]
+    fn config_camera_typo_is_an_error() {
+        for bad in [
+            "[camera]\nnoise_reducton = \"minimal\"\n",
+            "[camera]\nedge = \"high\"\n",
+        ] {
+            let p = tmp("camtypo").join("config.toml");
+            std::fs::write(&p, bad).unwrap();
+            assert!(load_config(&p).is_err(), "{bad}");
+        }
     }
 
     #[test]

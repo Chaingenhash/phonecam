@@ -44,7 +44,7 @@ use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
 };
-use crate::control::proto::Msg;
+use crate::control::proto::{CameraSettings, Msg};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
@@ -92,6 +92,8 @@ pub struct DaemonConfig {
     pub fps: u32,
     pub bitrate: u32,
     pub udp_port: u16,
+    /// Sent in `start`; `None` = phone defaults.
+    pub camera: Option<CameraSettings>,
     /// Keep streaming this long after the last consumer leaves.
     pub grace: Duration,
     /// Config `phone = "ip[:port]"`: connect there instead of using mDNS.
@@ -572,7 +574,7 @@ impl DaemonCore {
             fps: self.cfg.fps,
             bitrate: self.cfg.bitrate,
             udp_port: self.cfg.udp_port,
-            camera: None,
+            camera: self.cfg.camera,
         }
     }
 
