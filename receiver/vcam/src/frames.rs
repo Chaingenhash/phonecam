@@ -46,12 +46,17 @@ impl Feed {
             Some(info) => {
                 if !self.logged_mismatch {
                     log::line(&format!(
-                        "frame {}x{} does not match stream {w}x{h}",
+                        "frame {}x{} does not match stream {w}x{h}: scaling",
                         info.width, info.height
                     ));
                     self.logged_mismatch = true;
                 }
-                self.fallback(buf, w, h)
+                let (fw, fh) = (info.width as usize, info.height as usize);
+                if info.seq != self.last_seq && self.scratch.len() >= fw * fh * 3 / 2 {
+                    frameshare::scale_nv12_nearest(&self.scratch, fw, fh, buf, w, h);
+                    self.last_seq = info.seq;
+                    self.have_frame = true;
+                }
             }
             None => self.fallback(buf, w, h),
         }

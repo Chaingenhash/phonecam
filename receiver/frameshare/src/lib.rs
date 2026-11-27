@@ -195,6 +195,27 @@ pub fn yuyv_to_nv12(src: &[u8], width: usize, height: usize, dst: &mut [u8]) {
     }
 }
 
+/// Nearest-neighbour NV12 resize (`sw`x`sh` to `dw`x`dh`, all even): keeps a
+/// picture on screen when the stream size and the frame size disagree.
+pub fn scale_nv12_nearest(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    let (sy, suv) = src.split_at(sw * sh);
+    let (dy, duv) = dst.split_at_mut(dw * dh);
+    for (r, row) in dy.chunks_exact_mut(dw).take(dh).enumerate() {
+        let srow = &sy[(r * sh / dh) * sw..][..sw];
+        for (c, px) in row.iter_mut().enumerate() {
+            *px = srow[c * sw / dw];
+        }
+    }
+    let (scw, dcw) = (sw / 2, dw / 2);
+    for (r, row) in duv.chunks_exact_mut(dw).take(dh / 2).enumerate() {
+        let srow = &suv[(r * (sh / 2) / (dh / 2)) * sw..][..sw];
+        for (c, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let k = (c * scw / dcw) * 2;
+            *pair = [srow[k], srow[k + 1]];
+        }
+    }
+}
+
 /// `output-size.txt` contents (`"1280x720"`): even sides, 2..=MAX.
 pub fn read_output_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.trim().split_once('x')?;
@@ -344,5 +365,19 @@ mod tests {
         assert_eq!(read_output_size("4096x2160"), None);
         assert_eq!(read_output_size("abc"), None);
         assert_eq!(format_output_size(1280, 720), "1280x720\n");
+    }
+
+    #[test]
+    fn scale_nv12_nearest_halves_and_doubles() {
+        // 4x2 source: Y = 0..8, UV row = (100,200),(110,210).
+        let src = [0, 1, 2, 3, 4, 5, 6, 7, 100, 200, 110, 210];
+        let mut half = [0u8; 2 * 2 * 3 / 2];
+        scale_nv12_nearest(&src, 4, 2, &mut half, 2, 2);
+        assert_eq!(half, [0, 2, 4, 6, 100, 200]);
+        let mut double = [0u8; 8 * 4 * 3 / 2];
+        scale_nv12_nearest(&src, 4, 2, &mut double, 8, 4);
+        assert_eq!(&double[..8], &[0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(&double[24..32], &[4, 4, 5, 5, 6, 6, 7, 7]);
+        assert_eq!(&double[32..40], &[100, 200, 100, 200, 110, 210, 110, 210]);
     }
 }

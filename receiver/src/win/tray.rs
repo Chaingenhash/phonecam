@@ -12,6 +12,7 @@ use windows_core::{w, HSTRING, PCWSTR};
 use log::{error, info};
 
 use super::app::Daemon;
+use super::vcam::VirtualCamera;
 use super::{pair_window, settings_window, status_window, ui};
 use crate::cli::format_status;
 use crate::config::Config;
@@ -35,6 +36,9 @@ const ID_QUIT: u32 = 15;
 struct App {
     hwnd: HWND,
     daemon: Option<Daemon>,
+    /// Re-registered when the picture size changes: Frame Server keeps a
+    /// source (and its media type) alive across calls otherwise.
+    camera: Option<VirtualCamera>,
     last: StatusSnapshot,
     taskbar_created: u32,
     show_status: u32,
@@ -50,16 +54,30 @@ fn in_use(s: &StatusSnapshot) -> bool {
 /// when a stream starts).
 fn restart(cfg: Config) {
     let old = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.daemon.take()));
+    let old_size = old.as_ref().map(Daemon::size);
     if let Some(d) = old {
         d.stop();
     }
     match Daemon::start(&cfg) {
         Ok(d) => {
             info!("receiver restarted with new settings");
+            let resized = old_size != Some(d.size());
             APP.with_borrow_mut(|a| {
                 if let Some(a) = a.as_mut() {
                     a.daemon = Some(d);
                     a.pending = None;
+                    if resized {
+                        // Drop (Remove) first, then register again: Frame
+                        // Server builds a new source with the new size.
+                        a.camera = None;
+                        match VirtualCamera::register() {
+                            Ok(c) => {
+                                info!("virtual camera registered again for the new size");
+                                a.camera = Some(c);
+                            }
+                            Err(e) => error!("cannot register the virtual camera: {e}"),
+                        }
+                    }
                 }
             });
         }
@@ -289,7 +307,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Shows the tray icon and runs the message loop until Quit; then stops
 /// the daemon.
-pub fn run(daemon: Daemon) {
+pub fn run(daemon: Daemon, camera: VirtualCamera) {
     ui::register_class(CLASS, Some(wndproc));
     unsafe {
         let hwnd = CreateWindowExW(
@@ -310,6 +328,7 @@ pub fn run(daemon: Daemon) {
         APP.set(Some(App {
             hwnd,
             daemon: Some(daemon),
+            camera: Some(camera),
             last: StatusSnapshot::default(),
             pending: None,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),

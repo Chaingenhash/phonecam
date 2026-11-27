@@ -16,7 +16,9 @@ impl VirtualCamera {
     /// and registers the camera (session lifetime: it goes away with us).
     pub fn register() -> windows_core::Result<VirtualCamera> {
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            // A second registration (new picture size) finds COM and MF
+            // already started on this thread; both calls are reference counted.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,

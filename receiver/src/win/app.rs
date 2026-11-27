@@ -24,6 +24,7 @@ pub fn shared_dir() -> PathBuf {
 /// The running receiver: daemon threads plus the consumer watcher.
 pub struct Daemon {
     handle: DaemonHandle,
+    size: (u32, u32),
     stop: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
 }
@@ -44,15 +45,22 @@ impl Daemon {
             Some(p) => info!("paired with {} ({})", p.phone_name, p.phone_id),
             None => info!("not paired"),
         }
+        let size = (dc.width, dc.height);
         let sink = SharedMemSink::new(dc.width, dc.height);
         let handle = daemon::spawn(dc, pairing, sink)?;
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = watch_consumers(handle.sender(), stop.clone())?;
         Ok(Daemon {
             handle,
+            size,
             stop,
             watcher: Some(watcher),
         })
+    }
+
+    /// Output picture size.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     pub fn sender(&self) -> DaemonSender {
@@ -66,6 +74,23 @@ impl Daemon {
         }
         self.handle.shutdown();
     }
+}
+
+/// Registers the camera, retrying for ~10 s: at login (or right after the
+/// Frame Server service restarts) the first attempts can fail.
+fn register_camera() -> windows_core::Result<VirtualCamera> {
+    let mut last = None;
+    for attempt in 1..=10 {
+        match VirtualCamera::register() {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                warn!("registering the virtual camera failed (attempt {attempt}): {e}");
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(windows_core::Error::empty))
 }
 
 fn fatal(msg: &str) -> ! {
@@ -90,7 +115,7 @@ pub fn run() {
         tray::signal_running_instance();
         return;
     };
-    let _camera = VirtualCamera::register().unwrap_or_else(|e| {
+    let camera = register_camera().unwrap_or_else(|e| {
         fatal(&format!(
             "phonecam needs Windows 11 and a complete installation.\n\n{e}"
         ))
@@ -100,6 +125,6 @@ pub fn run() {
         .unwrap_or_else(|e| fatal(&format!("phonecam settings are invalid:\n\n{e:#}")));
     let daemon = Daemon::start(&config)
         .unwrap_or_else(|e| fatal(&format!("phonecam could not start:\n\n{e:#}")));
-    tray::run(daemon);
+    tray::run(daemon, camera);
     info!("quit");
 }
