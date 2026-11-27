@@ -96,3 +96,20 @@
   camera then fails ("I/O error").
 - 1080p in the VM: decode+level+upscale is heavy on 2 vCPUs — latency p50
   ~130–175 ms, p95 up to ~550 ms. Re-measure on a real PC.
+
+## Installer (Task 9)
+
+- `phonecam-setup-1.0.0.exe` (NSIS, 2.9 MB). Silent install over SSH and a
+  normal double-click install by the user both work: files in
+  `C:\Program Files\phonecam`, DLL registered (HKLM CLSID), HKLM Run entry,
+  Start-menu shortcut, firewall rule (inbound UDP, private, phonecam.exe),
+  `C:\ProgramData\phonecam` writable by Users and LocalService, Apps entry.
+- After a VM reboot phonecam starts by itself, still paired, phone connected.
+- Upgrade (1.0.1 over 1.0.0) during a capture: setup stops phonecam and the
+  Frame Server service to replace the DLL — the running capture ends; the new
+  version starts, keeps the pairing, and captures at 30 fps.
+- Uninstall (default) removes files, CLSID, Run entry, firewall rule and the
+  camera, keeps `%APPDATA%\phonecam`; reinstall is still paired. With "Also
+  remove settings and pairing" ticked the user must pair again (and in the VM
+  re-enter the phone address: NAT, no mDNS).
+- The Pair window was too short for an error plus the instructions; enlarged.
