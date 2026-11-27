@@ -1,6 +1,6 @@
 # phonecam
 
-Use an Android phone as a PC webcam. The Android app streams H.264 over RTP/UDP; the Rust receiver (`receiver/`) decodes it and writes YUYV frames to a v4l2loopback device that browsers see as a camera called "Phone Camera".
+Use an Android phone as a PC webcam. The Android app streams H.264 over RTP/UDP; the Rust receiver (`receiver/`) decodes it and writes YUYV frames to a v4l2loopback device that browsers see as a camera called "Phone Camera". On Windows 11 the same receiver runs as a tray app behind a virtual camera (see [Windows receiver](#windows-receiver)).
 
 ## Build dependencies
 
@@ -93,6 +93,7 @@ grace_s = 10            # keep streaming this long after the last consumer
 phone = "192.168.1.83"  # skip mDNS and connect here ("ip" or "ip:port")
 control_port = 5005     # port used with a bare `phone = "ip"`
 bitrate = 4000000       # bps asked of the phone's encoder (100000..50000000)
+udp_port = 5004         # UDP port the stream arrives on (`--port` overrides)
 
 [camera]                # image quality; every key optional (phone default in brackets)
 edge = "hq"             # sharpening: off | fast | hq            [hq]
@@ -195,6 +196,28 @@ adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez ready t
 adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez quit true
 ```
 
+## Windows receiver
+
+Windows 11 only (x64). `phonecam.exe` is a tray app running the same receiver core; `phonecam_vcam.dll` is a Media Foundation media source that Windows' Frame Server loads for the virtual camera **"Phone Camera (Windows Virtual Camera)"** (registered with `MFCreateVirtualCamera` while the app runs). Frames go from the app to the DLL through the shared section `Global\phonecam-frames` (`receiver/frameshare`); the DLL reports back how many apps use the camera, which drives on-demand start/stop like v4l2loopback's usage events on Linux. Pairing, status, settings and forget are in the tray menu. Friends' guide: [docs/INSTALL-windows.md](docs/INSTALL-windows.md).
+
+Settings live in `%APPDATA%\phonecam\config.toml` (same format as Linux; the Settings window writes `width`, `height`, `bitrate`, `[level]` and `phone`), the pairing in `%APPDATA%\phonecam\pairing.json`, the log in `%LOCALAPPDATA%\phonecam\phonecam.log`, the DLL's log and the picture size it advertises in `C:\ProgramData\phonecam\`.
+
+### Building
+
+Cross-built on Linux in Docker (mingw-w64, `x86_64-pc-windows-gnu`, NSIS); nothing to install on the host besides Docker:
+
+```bash
+packaging/windows/build.sh check   # cargo check for Windows
+packaging/windows/build.sh build   # receiver/target/x86_64-pc-windows-gnu/release/{phonecam.exe,phonecam_vcam.dll}
+packaging/windows/build.sh dist    # dist/phonecam-setup-<version>.exe
+```
+
+The installer registers the DLL (HKLM), adds a firewall rule for `phonecam.exe` (inbound UDP, private networks), starts phonecam at sign-in (HKLM Run) and stops Windows' camera service while it replaces the DLL. The binaries are unsigned (SmartScreen warns once).
+
+### Testing in a VM
+
+Notes from testing in Omarchy's Windows 11 container are in [docs/findings/2026-11-windows-receiver.md](docs/findings/2026-11-windows-receiver.md). Behind NAT the VM cannot find the phone by mDNS: set `phone = "<phone ip>"` and forward a UDP port (`udp_port = 5006`, not the Linux daemon's 5004). `cargo run --bin vcam-register` / `vcam-feed` are dev tools that register the camera and feed it a test pattern without the receiver.
+
 ## Debugging the stream without the receiver
 
 `docs/debug/phonecam.sdp` describes the stream (H.264, payload type 96, port 5004), so ffplay can show it directly. Stop the receiver first (only one program can bind the port):
@@ -206,7 +229,7 @@ ffplay -protocol_whitelist file,udp,rtp -fflags nobuffer -flags low_delay docs/d
 ## Tests
 
 ```bash
-cd receiver && cargo test && cargo clippy --all-targets
+cd receiver && cargo test --workspace && cargo clippy --workspace --all-targets
 # needs /dev/video10, v4l2-ctl (v4l-utils), and no receiver running:
 PHONECAM_TEST_DEVICE=/dev/video10 cargo test --test loopback_hw -- --ignored
 cd ../android && ./gradlew testDebugUnitTest

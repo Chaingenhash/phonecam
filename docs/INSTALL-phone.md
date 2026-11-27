@@ -1,7 +1,7 @@
 # phonecam on your phone
 
 phonecam turns an Android phone into a webcam for your computer. This page
-covers the phone. The computer part (Windows) comes separately.
+covers the phone. The computer part is in [INSTALL-windows.md](INSTALL-windows.md).
 
 **You need:** an Android phone with **Android 13 or newer**
 (Settings → About phone → Android version), on the same WiFi as the computer.
@@ -39,14 +39,14 @@ after every restart; phonecam starts after that.
 ## 4. Pair with your computer
 
 1. On the phone, tap **Pair new PC**. A countdown starts.
-2. On the computer, start pairing in the phonecam program there (it shows a
-   6-digit code; the exact steps come with the computer program).
+2. On the computer, right-click the phonecam icon (next to the clock) →
+   **Pair phone…** → **Continue**. It shows a 6-digit code.
 3. Type that code on the phone and tap **Pair**. The phone then shows
    "Paired with: <computer name>".
 
-From now on: open a call (Meet, Teams, …) on the computer and choose the phone
-camera there (its name comes with the computer program); the phone's back
-camera turns on by itself. Point the back
+From now on: open a call (Meet, Teams, …) on the computer and choose the camera
+**Phone Camera (Windows Virtual Camera)** there; the phone's back camera turns
+on by itself. Point the back
 camera at you, for example with the phone on a stand.
 
 ## Good to know
