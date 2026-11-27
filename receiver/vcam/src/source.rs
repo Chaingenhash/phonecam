@@ -34,7 +34,7 @@ delegate_attributes!(Source_Impl);
 impl Source {
     /// The source, its stream wired back to it. `activator` attributes are
     /// copied in (Frame Server sets some on the activator).
-    pub fn create(activator: &IMFAttributes) -> Result<IMFMediaSourceEx> {
+    pub fn create(activator: &IMFAttributes) -> Result<ComObject<Source>> {
         let attrs = new_store()?;
         let (w, h) = frames::output_size();
         log::line(&format!("source create {w}x{h}"));
@@ -56,9 +56,15 @@ impl Source {
             descriptor,
             queue: Mutex::new(Some(unsafe { MFCreateEventQueue()? })),
         };
-        let iface: IMFMediaSourceEx = source.into();
-        stream.set_source(iface.cast()?);
-        Ok(iface)
+        let obj = ComObject::new(source);
+        let ex: IMFMediaSourceEx = obj.to_interface();
+        stream.set_source(ex.cast()?);
+        Ok(obj)
+    }
+
+    /// After `Shutdown` the source answers MF_E_SHUTDOWN to everything.
+    pub fn is_shut_down(&self) -> bool {
+        self.queue.lock().map(|q| q.is_none()).unwrap_or(true)
     }
 
     fn queue(&self) -> Result<IMFMediaEventQueue> {

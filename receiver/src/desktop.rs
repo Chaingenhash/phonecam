@@ -1,7 +1,7 @@
 //! What the Windows tray shows, as plain functions (tested on any OS).
 use crate::cli::sanitize;
 use crate::config::{Config, LevelConfig};
-use crate::status::StatusSnapshot;
+use crate::status::{StatusReply, StatusSnapshot};
 
 /// Longest tray line (the tooltip limit is 127 UTF-16 units; menus stay short).
 pub const MAX_TRAY_CHARS: usize = 63;
@@ -27,6 +27,21 @@ pub fn tray_line(s: &StatusSnapshot) -> String {
         .take(budget)
         .collect();
     format!("{pre}{name}{post}")
+}
+
+/// The snapshot in a status reply; `None` when the daemon did not answer
+/// (timeout, queue full): unknown, not "idle".
+pub fn status_from_reply(r: StatusReply) -> Option<StatusSnapshot> {
+    match r {
+        StatusReply::Status(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Whether an app may be using the camera; an unknown state counts as in use
+/// so deferred settings never restart the receiver under a call.
+pub fn camera_maybe_in_use(s: Option<&StatusSnapshot>) -> bool {
+    s.is_none_or(|s| s.consumer_active || s.streaming)
 }
 
 /// Picture sizes offered in Settings.
@@ -309,5 +324,28 @@ mod tests {
         };
         assert_eq!(apply_plan(&old, &big, true), (None, ApplyWhen::WhenIdle));
         assert_eq!(apply_plan(&old, &big, false), (None, ApplyWhen::Now));
+    }
+
+    #[test]
+    fn status_unavailable_is_not_idle() {
+        let busy = StatusSnapshot {
+            streaming: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            status_from_reply(StatusReply::Status(busy.clone())),
+            Some(busy)
+        );
+        // A daemon that did not answer tells nothing: never "idle".
+        let timeout = StatusReply::Error {
+            msg: "the daemon did not answer".into(),
+        };
+        assert_eq!(status_from_reply(timeout.clone()), None);
+        assert!(camera_maybe_in_use(None));
+        assert!(camera_maybe_in_use(Some(&StatusSnapshot {
+            consumer_active: true,
+            ..Default::default()
+        })));
+        assert!(!camera_maybe_in_use(Some(&StatusSnapshot::default())));
     }
 }

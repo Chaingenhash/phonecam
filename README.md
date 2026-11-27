@@ -200,7 +200,7 @@ adb shell am start -n io.github.chaingenhash.phonecam/.MainActivity --ez quit tr
 
 Windows 11 only (x64). `phonecam.exe` is a tray app running the same receiver core; `phonecam_vcam.dll` is a Media Foundation media source that Windows' Frame Server loads for the virtual camera **"Phone Camera (Windows Virtual Camera)"** (registered with `MFCreateVirtualCamera` while the app runs). Frames go from the app to the DLL through the shared section `Global\phonecam-frames` (`receiver/frameshare`); the DLL reports back how many apps use the camera, which drives on-demand start/stop like v4l2loopback's usage events on Linux. Pairing, status, settings and forget are in the tray menu. Friends' guide: [docs/INSTALL-windows.md](docs/INSTALL-windows.md).
 
-Settings live in `%APPDATA%\phonecam\config.toml` (same format as Linux; the Settings window writes `width`, `height`, `bitrate`, `[level]` and `phone`), the pairing in `%APPDATA%\phonecam\pairing.json`, the log in `%LOCALAPPDATA%\phonecam\phonecam.log`, the DLL's log and the picture size it advertises in `C:\ProgramData\phonecam\`.
+Settings live in `%APPDATA%\phonecam\config.toml` (same format as Linux; the Settings window writes `width`, `height`, `bitrate`, `[level]` and `phone`), the pairing in `%APPDATA%\phonecam\pairing.json`, the log in `%LOCALAPPDATA%\phonecam\phonecam.log`, the picture size the DLL advertises in `C:\ProgramData\phonecam\output-size.txt` and the DLL's log in `C:\ProgramData\phonecam\vcam\vcam.log` (writable only by SYSTEM, LocalService and Administrators).
 
 ### Building
 

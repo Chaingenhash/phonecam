@@ -78,9 +78,19 @@ Section "phonecam" SecMain
     Abort
   ${EndIf}
 
-  ; Shared with the camera DLL (runs as LocalService): picture size, DLL log.
+  ; Shared with the camera DLL (runs as LocalService). Users may only write
+  ; output-size.txt (the picture size phonecam.exe advertises); the DLL's log
+  ; folder is writable by SYSTEM, LocalService and Administrators only, so a
+  ; standard user cannot redirect the service's file writes.
   CreateDirectory "$APPDATA\phonecam"
-  nsExec::Exec 'icacls "$APPDATA\phonecam" /grant *S-1-5-32-545:(OI)(CI)M /grant *S-1-5-19:(OI)(CI)M'
+  nsExec::Exec 'icacls "$APPDATA\phonecam" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /grant:r *S-1-5-19:(OI)(CI)RX'
+  Pop $0
+  CreateDirectory "$APPDATA\phonecam\vcam"
+  nsExec::Exec 'icacls "$APPDATA\phonecam\vcam" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-19:(OI)(CI)M /grant:r *S-1-5-32-545:(OI)(CI)RX'
+  Pop $0
+  FileOpen $1 "$APPDATA\phonecam\output-size.txt" a
+  FileClose $1
+  nsExec::Exec 'icacls "$APPDATA\phonecam\output-size.txt" /grant *S-1-5-32-545:M'
   Pop $0
 
   nsExec::Exec 'netsh advfirewall firewall delete rule name="phonecam"'

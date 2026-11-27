@@ -78,7 +78,7 @@ impl Daemon {
 
 /// Registers the camera, retrying for ~10 s: at login (or right after the
 /// Frame Server service restarts) the first attempts can fail.
-fn register_camera() -> windows_core::Result<VirtualCamera> {
+pub fn register_camera() -> windows_core::Result<VirtualCamera> {
     let mut last = None;
     for attempt in 1..=10 {
         match VirtualCamera::register() {
@@ -127,6 +127,6 @@ pub fn run() {
             "phonecam needs Windows 11 and a complete installation.\n\n{e}"
         ))
     });
-    tray::run(daemon, camera);
+    tray::run(daemon, camera, config);
     info!("quit");
 }

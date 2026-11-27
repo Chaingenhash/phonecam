@@ -1,5 +1,7 @@
-//! `%ProgramData%\phonecam\vcam.log`: one line per event, truncated at load
-//! when over 1 MB. Logging never fails the caller.
+//! `%ProgramData%\phonecam\vcam\vcam.log`: one line per event, truncated at
+//! load when over 1 MB. Logging never fails the caller. The `vcam` folder is
+//! writable only by SYSTEM, LocalService and Administrators (installer), so a
+//! standard user cannot redirect these writes.
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,7 +18,7 @@ pub fn shared_dir() -> PathBuf {
 }
 
 pub fn line(msg: &str) {
-    let path = shared_dir().join("vcam.log");
+    let path = shared_dir().join("vcam").join("vcam.log");
     let _g = LOCK.lock();
     TRIM.call_once(|| {
         if std::fs::metadata(&path)

@@ -27,6 +27,7 @@ const ID_SAVE: i32 = 312;
 const ID_CANCEL: i32 = 313;
 const CLASS: windows_core::PCWSTR = w!("phonecam-settings");
 
+#[derive(Clone, Copy)]
 struct State {
     hwnd: HWND,
     r720: HWND,
@@ -270,7 +271,7 @@ fn save(s: &State) -> bool {
         ui::set_text(s.message, &format!("Cannot save: {e:#}"));
         return false;
     }
-    match super::tray::apply_settings(&old, &new, cfg) {
+    match super::tray::apply_settings(&old, &new, cfg, s.hwnd) {
         ApplyWhen::WhenIdle => {
             ui::set_text(s.message, "Saved. Applies at the next call.");
             false
@@ -300,8 +301,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }),
                     ID_SAVE => {
-                        let close = STATE.with_borrow(|s| s.as_ref().is_some_and(save));
-                        if close {
+                        // Copy the handles out: saving can show a message box,
+                        // whose message loop may destroy this window (STATE).
+                        let state = STATE.with_borrow(|s| *s);
+                        if state.is_some_and(|s| save(&s)) && IsWindow(Some(hwnd)).as_bool() {
                             let _ = DestroyWindow(hwnd);
                         }
                     }

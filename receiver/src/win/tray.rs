@@ -11,14 +11,16 @@ use windows_core::{w, HSTRING, PCWSTR};
 
 use log::{error, info};
 
-use super::app::Daemon;
+use super::app::{register_camera, Daemon};
 use super::vcam::VirtualCamera;
 use super::{pair_window, settings_window, status_window, ui};
 use crate::cli::format_status;
 use crate::config::Config;
 use crate::daemon::DaemonInput;
-use crate::desktop::{apply_plan, tray_line, ApplyWhen, Settings};
-use crate::status::{StatusReply, StatusRequest, StatusSnapshot};
+use crate::desktop::{
+    apply_plan, camera_maybe_in_use, status_from_reply, tray_line, ApplyWhen, Settings,
+};
+use crate::status::{StatusRequest, StatusSnapshot};
 
 pub const CLASS: PCWSTR = w!("phonecam-tray");
 /// Registered message a second phonecam.exe posts: "open Status".
@@ -44,73 +46,124 @@ struct App {
     show_status: u32,
     /// Saved settings waiting for the camera to be free.
     pending: Option<Config>,
+    /// The settings the running receiver was started with.
+    config: Config,
 }
 
-fn in_use(s: &StatusSnapshot) -> bool {
-    s.consumer_active || s.streaming
+fn error_box(owner: Option<HWND>, text: &str) {
+    unsafe {
+        MessageBoxW(
+            owner,
+            &HSTRING::from(text),
+            w!("phonecam"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 /// Restarts the receiver with `cfg` (settings that the phone only takes
-/// when a stream starts).
-fn restart(cfg: Config) {
-    let old = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.daemon.take()));
+/// when a stream starts). If `cfg` does not start, the previous settings
+/// are started again. A size change registers the camera again. No APP
+/// borrow is held while a message box runs (it pumps messages).
+fn restart(cfg: Config, owner: Option<HWND>) {
+    let (old, old_cfg) = APP.with_borrow_mut(|a| {
+        a.as_mut()
+            .map(|a| (a.daemon.take(), a.config.clone()))
+            .unwrap_or_default()
+    });
     let old_size = old.as_ref().map(Daemon::size);
     if let Some(d) = old {
         d.stop();
     }
-    match Daemon::start(&cfg) {
+    let (daemon, running_cfg) = match Daemon::start(&cfg) {
         Ok(d) => {
             info!("receiver restarted with new settings");
-            let resized = old_size != Some(d.size());
-            APP.with_borrow_mut(|a| {
-                if let Some(a) = a.as_mut() {
-                    a.daemon = Some(d);
-                    a.pending = None;
-                    if resized {
-                        // Drop (Remove) first, then register again: Frame
-                        // Server builds a new source with the new size.
-                        a.camera = None;
-                        match VirtualCamera::register() {
-                            Ok(c) => {
-                                info!("virtual camera registered again for the new size");
-                                a.camera = Some(c);
-                            }
-                            Err(e) => error!("cannot register the virtual camera: {e}"),
-                        }
-                    }
-                }
-            });
+            (Some(d), cfg)
         }
         Err(e) => {
             error!("cannot restart the receiver: {e:#}");
-            let text = HSTRING::from(format!("phonecam could not apply the settings:\n\n{e:#}"));
-            unsafe {
-                MessageBoxW(None, &text, w!("phonecam"), MB_OK | MB_ICONERROR);
+            error_box(
+                owner,
+                &format!(
+                    "phonecam could not apply the settings, keeping the previous ones:\n\n{e:#}"
+                ),
+            );
+            match Daemon::start(&old_cfg) {
+                Ok(d) => (Some(d), old_cfg),
+                Err(e) => {
+                    error!("cannot start the receiver again: {e:#}");
+                    error_box(
+                        owner,
+                        &format!("phonecam stopped working; quit and start it again.\n\n{e:#}"),
+                    );
+                    (None, old_cfg)
+                }
+            }
+        }
+    };
+    let resized = daemon
+        .as_ref()
+        .map(Daemon::size)
+        .is_some_and(|s| Some(s) != old_size);
+    APP.with_borrow_mut(|a| {
+        if let Some(a) = a.as_mut() {
+            a.daemon = daemon;
+            a.config = running_cfg;
+            a.pending = None;
+            if resized {
+                // Drop (Remove) first: Frame Server then builds a new source
+                // with the new size.
+                a.camera = None;
+            }
+        }
+    });
+    if resized {
+        match register_camera() {
+            Ok(c) => {
+                info!("virtual camera registered again for the new size");
+                APP.with_borrow_mut(|a| {
+                    if let Some(a) = a.as_mut() {
+                        a.camera = Some(c);
+                    }
+                });
+            }
+            Err(e) => {
+                error!("cannot register the virtual camera: {e}");
+                error_box(owner, &format!("Phone Camera could not be set up again; quit phonecam and start it again.\n\n{e}"));
             }
         }
     }
 }
 
 /// Saved settings from the Settings window: smoothing now, the rest now or
-/// when the camera is next free.
-pub fn apply_settings(old: &Settings, new: &Settings, cfg: Config) -> ApplyWhen {
-    let (busy, sender) = APP.with_borrow(|a| {
+/// when the camera is next free. Asks the daemon for a fresh state; if it
+/// does not answer, the camera counts as in use.
+pub fn apply_settings(old: &Settings, new: &Settings, cfg: Config, owner: HWND) -> ApplyWhen {
+    let sender = APP.with_borrow(|a| {
         a.as_ref()
-            .map(|a| (in_use(&a.last), a.daemon.as_ref().map(|d| d.sender())))
-            .unwrap_or_default()
+            .and_then(|a| a.daemon.as_ref().map(|d| d.sender()))
     });
+    let fresh = sender
+        .as_ref()
+        .and_then(|tx| status_from_reply(tx.request(StatusRequest::Status, None)));
+    let busy = camera_maybe_in_use(fresh.as_ref());
     let (smooth, when) = apply_plan(old, new, busy);
-    if let (Some(s), Some(tx)) = (smooth, sender) {
+    if let (Some(s), Some(tx)) = (smooth, &sender) {
         tx.send(DaemonInput::SetSmoothing(s));
     }
     match when {
-        ApplyWhen::Now => restart(cfg),
+        ApplyWhen::Now => restart(cfg, Some(owner)),
         ApplyWhen::WhenIdle => APP.with_borrow_mut(|a| {
             if let Some(a) = a.as_mut() {
                 a.pending = Some(cfg);
             }
         }),
-        ApplyWhen::Never => {}
+        ApplyWhen::Never => APP.with_borrow_mut(|a| {
+            // Smoothing only: remember it for the next restart.
+            if let Some(a) = a.as_mut() {
+                a.config = cfg;
+            }
+        }),
     }
     when
 }
@@ -139,16 +192,15 @@ fn tooltip(s: &StatusSnapshot) -> String {
 }
 
 fn refresh() {
-    let snap = APP
-        .with_borrow(|a| {
-            a.as_ref()
-                .and_then(|a| a.daemon.as_ref().map(|d| d.sender()))
-        })
-        .map(|tx| match tx.request(StatusRequest::Status, None) {
-            StatusReply::Status(s) => s,
-            _ => StatusSnapshot::default(),
-        });
-    let Some(snap) = snap else { return };
+    let sender = APP.with_borrow(|a| {
+        a.as_ref()
+            .and_then(|a| a.daemon.as_ref().map(|d| d.sender()))
+    });
+    let Some(tx) = sender else { return };
+    // No answer: keep showing the last state, and never treat it as idle.
+    let Some(snap) = status_from_reply(tx.request(StatusRequest::Status, None)) else {
+        return;
+    };
     APP.with_borrow_mut(|a| {
         if let Some(a) = a.as_mut() {
             if tooltip(&a.last) != tooltip(&snap) {
@@ -163,9 +215,9 @@ fn refresh() {
     if status_window::is_open() {
         status_window::refresh(&format_status(&snap));
     }
-    if !in_use(&snap) {
+    if !camera_maybe_in_use(Some(&snap)) {
         if let Some(cfg) = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.pending.take())) {
-            restart(cfg);
+            restart(cfg, None);
         }
     }
 }
@@ -307,7 +359,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Shows the tray icon and runs the message loop until Quit; then stops
 /// the daemon.
-pub fn run(daemon: Daemon, camera: VirtualCamera) {
+pub fn run(daemon: Daemon, camera: VirtualCamera, config: Config) {
     ui::register_class(CLASS, Some(wndproc));
     unsafe {
         let hwnd = CreateWindowExW(
@@ -331,6 +383,7 @@ pub fn run(daemon: Daemon, camera: VirtualCamera) {
             camera: Some(camera),
             last: StatusSnapshot::default(),
             pending: None,
+            config,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             show_status: RegisterWindowMessageW(SHOW_STATUS_MSG),
         }));

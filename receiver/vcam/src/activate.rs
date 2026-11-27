@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Media::MediaFoundation::*;
-use windows_core::{implement, Interface, Result, GUID};
+use windows_core::{implement, ComObject, Interface, Result, GUID};
 
 use crate::attrs::{delegate_attributes, new_store};
 use crate::source::Source;
@@ -12,7 +12,7 @@ use crate::{guard, log, CLSID_PHONECAM_VCAM};
 #[implement(IMFActivate)]
 pub struct Activator {
     attrs: IMFAttributes,
-    source: Mutex<Option<IMFMediaSourceEx>>,
+    source: Mutex<Option<ComObject<Source>>>,
 }
 
 delegate_attributes!(Activator_Impl);
@@ -42,10 +42,11 @@ impl IMFActivate_Impl for Activator_Impl {
                 .source
                 .lock()
                 .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
-            if slot.is_none() {
+            // A source Frame Server shut down earlier is dead: build a new one.
+            if slot.as_ref().is_none_or(|s| s.is_shut_down()) {
                 *slot = Some(Source::create(&self.attrs)?);
             }
-            let src = slot.as_ref().ok_or(E_POINTER)?;
+            let src: IMFMediaSourceEx = slot.as_ref().ok_or(E_POINTER)?.to_interface();
             unsafe { src.query(riid, ppv).ok() }
         })
     }
