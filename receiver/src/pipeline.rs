@@ -319,6 +319,16 @@ impl<S: FrameSink> Pipeline<S> {
         }
     }
 
+    /// New smoothing for the current and later streams' levelling.
+    pub fn set_smoothing(&mut self, smooth_s: f32) {
+        if let Some(l) = self.level.as_mut() {
+            l.smooth_s = smooth_s;
+            if let Some((_, _, lv)) = l.leveler.as_mut() {
+                lv.set_smooth_s(smooth_s);
+            }
+        }
+    }
+
     /// Decodes `au` into `self.out`. `Ok(None)` = no picture yet.
     fn decode(&mut self, au: &AccessUnit) -> anyhow::Result<Option<Shown>> {
         let (out_w, out_h) = (self.cfg.width, self.cfg.height);

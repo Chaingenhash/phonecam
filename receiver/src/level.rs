@@ -256,6 +256,11 @@ impl Leveler {
         }
     }
 
+    /// Change the smoothing time constant (keeps the current state).
+    pub fn set_smooth_s(&mut self, smooth_s: f32) {
+        self.smooth_s = smooth_s;
+    }
+
     /// Forget smoothing, roll and zoom history (orientation lost).
     pub fn reset(&mut self) {
         self.smoothed = None;

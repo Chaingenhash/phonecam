@@ -146,6 +146,8 @@ pub enum DaemonInput {
         rtp_ts: u32,
     },
     Video(VideoReport),
+    /// New horizon-lock smoothing, seconds (clamped to 0..=5); applies at once.
+    SetSmoothing(f32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,6 +166,8 @@ pub enum Action {
     Level(Option<CameraInfo>),
     /// The placeholder's message changed (see [`DaemonCore::banner`]).
     Banner(Banner),
+    /// Use this horizon-lock smoothing from now on.
+    Smoothing(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +345,12 @@ impl DaemonCore {
             }
             DaemonInput::Frame { pc_us, rtp_ts } => self.on_frame(pc_us, rtp_ts),
             DaemonInput::Video(r) => self.on_video(r),
+            DaemonInput::SetSmoothing(s) if !s.is_nan() => {
+                let s = s.clamp(0.0, 5.0);
+                self.cfg.level.smooth_s = s;
+                acts.push(Action::Smoothing(s));
+            }
+            DaemonInput::SetSmoothing(_) => {}
         }
         self.step(now, &mut acts);
         acts
@@ -1029,13 +1039,15 @@ enum VideoCtl {
     Banner(Banner),
     /// Camera info for the horizon lock (`None` = off or unavailable).
     Level(Option<CameraInfo>),
+    /// Horizon-lock smoothing, seconds.
+    Smoothing(f32),
 }
 
 /// Plan 1's receive loop plus the source filter. Returns on `stop` or error.
 fn video_loop<S: FrameSink>(
     sock: UdpSocket,
     mut pipeline: Pipeline<S>,
-    smooth_s: f32,
+    mut smooth_s: f32,
     stop: &AtomicBool,
     tx: &SyncSender<ShellInput>,
     ctl_rx: &Receiver<VideoCtl>,
@@ -1059,6 +1071,10 @@ fn video_loop<S: FrameSink>(
                 VideoCtl::Level(cam) => {
                     debug!("horizon lock camera info: {cam:?}");
                     pipeline.set_level(cam, smooth_s);
+                }
+                VideoCtl::Smoothing(s) => {
+                    smooth_s = s;
+                    pipeline.set_smoothing(s);
                 }
             }
         }
@@ -1484,6 +1500,10 @@ impl Shell {
                 Action::Banner(b) => {
                     debug!("placeholder: {}", b.text());
                     let _ = self.video_tx.send(VideoCtl::Banner(b));
+                }
+                Action::Smoothing(s) => {
+                    info!("horizon lock smoothing {s:.1} s");
+                    let _ = self.video_tx.send(VideoCtl::Smoothing(s));
                 }
             }
         }

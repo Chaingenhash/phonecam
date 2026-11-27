@@ -1,5 +1,6 @@
 //! What the Windows tray shows, as plain functions (tested on any OS).
 use crate::cli::sanitize;
+use crate::config::{Config, LevelConfig};
 use crate::status::StatusSnapshot;
 
 /// Longest tray line (the tooltip limit is 127 UTF-16 units; menus stay short).
@@ -28,9 +29,119 @@ pub fn tray_line(s: &StatusSnapshot) -> String {
     format!("{pre}{name}{post}")
 }
 
+/// Picture sizes offered in Settings.
+pub const SIZES: [(u32, u32); 2] = [(1280, 720), (1920, 1080)];
+/// Smoothing slider range, seconds.
+pub const MAX_SMOOTH_S: f32 = 5.0;
+
+/// Settings "Quality": the bitrate asked of the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Lower,
+    Normal,
+    High,
+}
+
+impl Quality {
+    pub fn bitrate(self) -> u32 {
+        match self {
+            Quality::Lower => 2_000_000,
+            Quality::Normal => 4_000_000,
+            Quality::High => 8_000_000,
+        }
+    }
+
+    pub fn from_bitrate(b: u32) -> Quality {
+        match b {
+            0..3_000_000 => Quality::Lower,
+            3_000_000..6_000_000 => Quality::Normal,
+            _ => Quality::High,
+        }
+    }
+}
+
+/// What the Settings window edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub size: (u32, u32),
+    pub level: bool,
+    pub smooth_s: f32,
+    pub quality: Quality,
+    /// `""` = find the phone automatically (mDNS).
+    pub phone: String,
+}
+
+impl Settings {
+    /// From the config file, defaults for what it leaves out (a size other
+    /// than the offered ones shows as 1280x720).
+    pub fn from_config(c: &Config) -> Settings {
+        let size = match (c.width, c.height) {
+            (Some(w), Some(h)) if SIZES.contains(&(w, h)) => (w, h),
+            _ => SIZES[0],
+        };
+        let level = c.level.unwrap_or_default();
+        Settings {
+            size,
+            level: level.enabled.unwrap_or(true),
+            smooth_s: level.smooth_s.unwrap_or(1.0),
+            quality: Quality::from_bitrate(c.bitrate.unwrap_or(4_000_000)),
+            phone: c.phone.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Writes these settings into `c`, keeping every other key. A bad phone
+    /// address is an error and leaves `c` unchanged.
+    pub fn apply_to(&self, c: &mut Config) -> anyhow::Result<()> {
+        let phone = Some(self.phone.trim().to_string()).filter(|p| !p.is_empty());
+        let mut next = c.clone();
+        next.phone = phone;
+        next.phone_addr()?;
+        next.width = Some(self.size.0);
+        next.height = Some(self.size.1);
+        next.bitrate = Some(self.quality.bitrate());
+        next.level = Some(LevelConfig {
+            enabled: Some(self.level),
+            smooth_s: Some(self.smooth_s.clamp(0.0, MAX_SMOOTH_S)),
+            ..c.level.unwrap_or_default()
+        });
+        *c = next;
+        Ok(())
+    }
+}
+
+/// When saved settings reach the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyWhen {
+    /// Nothing to restart.
+    Never,
+    /// Restart the receiver now (the camera is not in use).
+    Now,
+    /// Restart it once no app uses the camera (the phone only takes size,
+    /// horizon lock and bitrate when a stream starts).
+    WhenIdle,
+}
+
+/// What saving `new` over `old` does: smoothing applies live (returned),
+/// anything else restarts the receiver, deferred while the camera is in use.
+pub fn apply_plan(old: &Settings, new: &Settings, camera_in_use: bool) -> (Option<f32>, ApplyWhen) {
+    let smoothing = (old.smooth_s != new.smooth_s).then_some(new.smooth_s);
+    let restart = old.size != new.size
+        || old.level != new.level
+        || old.quality != new.quality
+        || old.phone.trim() != new.phone.trim();
+    let when = match (restart, camera_in_use) {
+        (false, _) => ApplyWhen::Never,
+        (true, false) => ApplyWhen::Now,
+        (true, true) => ApplyWhen::WhenIdle,
+    };
+    (smoothing, when)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::control::proto::CameraSettings;
 
     fn snap(connection: &str) -> StatusSnapshot {
         StatusSnapshot {
@@ -83,5 +194,120 @@ mod tests {
         assert!(line.chars().count() <= MAX_TRAY_CHARS, "{line}");
         assert!(!line.chars().any(char::is_control), "{line:?}");
         assert!(line.ends_with("– ready"), "{line}");
+    }
+
+    #[test]
+    fn quality_mapping() {
+        assert_eq!(Quality::Lower.bitrate(), 2_000_000);
+        assert_eq!(Quality::Normal.bitrate(), 4_000_000);
+        assert_eq!(Quality::High.bitrate(), 8_000_000);
+        assert_eq!(Quality::from_bitrate(4_000_000), Quality::Normal);
+        assert_eq!(Quality::from_bitrate(1_000_000), Quality::Lower);
+        assert_eq!(Quality::from_bitrate(50_000_000), Quality::High);
+    }
+
+    #[test]
+    fn settings_defaults_from_empty_config() {
+        let s = Settings::from_config(&Config::default());
+        assert_eq!(
+            s,
+            Settings {
+                size: (1280, 720),
+                level: true,
+                smooth_s: 1.0,
+                quality: Quality::Normal,
+                phone: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn settings_roundtrip_keeps_other_keys() {
+        let mut c = Config {
+            udp_port: Some(5006),
+            camera: Some(CameraSettings {
+                sharpness: Some(3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut s = Settings::from_config(&c);
+        s.size = (1920, 1080);
+        s.level = false;
+        s.smooth_s = 2.5;
+        s.quality = Quality::High;
+        s.phone = "192.168.1.73".into();
+        s.apply_to(&mut c).unwrap();
+        assert_eq!(c.udp_port, Some(5006));
+        assert_eq!(c.camera.unwrap().sharpness, Some(3));
+        assert_eq!((c.width, c.height), (Some(1920), Some(1080)));
+        assert_eq!(c.bitrate, Some(8_000_000));
+        assert_eq!(c.level.unwrap().enabled, Some(false));
+        assert_eq!(c.level.unwrap().smooth_s, Some(2.5));
+        assert_eq!(c.phone.as_deref(), Some("192.168.1.73"));
+        assert_eq!(Settings::from_config(&c), s);
+        s.phone = "  ".into();
+        s.apply_to(&mut c).unwrap();
+        assert_eq!(c.phone, None);
+    }
+
+    #[test]
+    fn invalid_phone_address_is_rejected() {
+        let mut c = Config {
+            width: Some(1280),
+            ..Default::default()
+        };
+        let before = c.clone();
+        for bad in ["abc", "1.2.3"] {
+            let s = Settings {
+                phone: bad.into(),
+                size: (1920, 1080),
+                ..Settings::from_config(&c)
+            };
+            assert!(s.apply_to(&mut c).is_err(), "{bad}");
+            assert_eq!(c, before, "{bad}");
+        }
+    }
+
+    #[test]
+    fn apply_plan_rules() {
+        let old = Settings::from_config(&Config::default());
+        let smooth = Settings {
+            smooth_s: 2.0,
+            ..old.clone()
+        };
+        assert_eq!(
+            apply_plan(&old, &smooth, false),
+            (Some(2.0), ApplyWhen::Never)
+        );
+        assert_eq!(
+            apply_plan(&old, &smooth, true),
+            (Some(2.0), ApplyWhen::Never)
+        );
+        let quality = Settings {
+            quality: Quality::High,
+            ..old.clone()
+        };
+        assert_eq!(apply_plan(&old, &quality, false), (None, ApplyWhen::Now));
+        let both = Settings {
+            level: false,
+            ..smooth.clone()
+        };
+        assert_eq!(
+            apply_plan(&old, &both, true),
+            (Some(2.0), ApplyWhen::WhenIdle)
+        );
+        assert_eq!(apply_plan(&old, &old, true), (None, ApplyWhen::Never));
+    }
+
+    #[test]
+    fn size_change_in_call_waits_for_idle() {
+        let old = Settings::from_config(&Config::default());
+        let big = Settings {
+            size: (1920, 1080),
+            ..old.clone()
+        };
+        assert_eq!(apply_plan(&old, &big, true), (None, ApplyWhen::WhenIdle));
+        assert_eq!(apply_plan(&old, &big, false), (None, ApplyWhen::Now));
     }
 }

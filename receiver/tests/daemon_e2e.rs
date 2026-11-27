@@ -1338,3 +1338,17 @@ fn surviving_stream_gets_current_start() {
     let (mut c, t0) = core_with(level_cfg(true));
     assert!(sends(&c.handle(started_with(1, None), t0)).is_empty());
 }
+
+#[test]
+fn set_smoothing_emits_action_clamped() {
+    let (mut c, t0) = core(None);
+    assert!(c
+        .handle(DaemonInput::SetSmoothing(9.0), t0)
+        .contains(&Action::Smoothing(5.0)));
+    assert!(c
+        .handle(DaemonInput::SetSmoothing(-1.0), t0)
+        .contains(&Action::Smoothing(0.0)));
+    assert!(c
+        .handle(DaemonInput::SetSmoothing(2.5), t0)
+        .contains(&Action::Smoothing(2.5)));
+}

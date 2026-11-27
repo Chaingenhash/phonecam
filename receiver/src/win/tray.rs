@@ -9,10 +9,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{w, HSTRING, PCWSTR};
 
+use log::{error, info};
+
 use super::app::Daemon;
-use super::{pair_window, status_window, ui};
+use super::{pair_window, settings_window, status_window, ui};
 use crate::cli::format_status;
-use crate::desktop::tray_line;
+use crate::config::Config;
+use crate::daemon::DaemonInput;
+use crate::desktop::{apply_plan, tray_line, ApplyWhen, Settings};
 use crate::status::{StatusReply, StatusRequest, StatusSnapshot};
 
 pub const CLASS: PCWSTR = w!("phonecam-tray");
@@ -34,6 +38,63 @@ struct App {
     last: StatusSnapshot,
     taskbar_created: u32,
     show_status: u32,
+    /// Saved settings waiting for the camera to be free.
+    pending: Option<Config>,
+}
+
+fn in_use(s: &StatusSnapshot) -> bool {
+    s.consumer_active || s.streaming
+}
+
+/// Restarts the receiver with `cfg` (settings that the phone only takes
+/// when a stream starts).
+fn restart(cfg: Config) {
+    let old = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.daemon.take()));
+    if let Some(d) = old {
+        d.stop();
+    }
+    match Daemon::start(&cfg) {
+        Ok(d) => {
+            info!("receiver restarted with new settings");
+            APP.with_borrow_mut(|a| {
+                if let Some(a) = a.as_mut() {
+                    a.daemon = Some(d);
+                    a.pending = None;
+                }
+            });
+        }
+        Err(e) => {
+            error!("cannot restart the receiver: {e:#}");
+            let text = HSTRING::from(format!("phonecam could not apply the settings:\n\n{e:#}"));
+            unsafe {
+                MessageBoxW(None, &text, w!("phonecam"), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+}
+
+/// Saved settings from the Settings window: smoothing now, the rest now or
+/// when the camera is next free.
+pub fn apply_settings(old: &Settings, new: &Settings, cfg: Config) -> ApplyWhen {
+    let (busy, sender) = APP.with_borrow(|a| {
+        a.as_ref()
+            .map(|a| (in_use(&a.last), a.daemon.as_ref().map(|d| d.sender())))
+            .unwrap_or_default()
+    });
+    let (smooth, when) = apply_plan(old, new, busy);
+    if let (Some(s), Some(tx)) = (smooth, sender) {
+        tx.send(DaemonInput::SetSmoothing(s));
+    }
+    match when {
+        ApplyWhen::Now => restart(cfg),
+        ApplyWhen::WhenIdle => APP.with_borrow_mut(|a| {
+            if let Some(a) = a.as_mut() {
+                a.pending = Some(cfg);
+            }
+        }),
+        ApplyWhen::Never => {}
+    }
+    when
 }
 
 thread_local! {
@@ -84,6 +145,11 @@ fn refresh() {
     if status_window::is_open() {
         status_window::refresh(&format_status(&snap));
     }
+    if !in_use(&snap) {
+        if let Some(cfg) = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.pending.take())) {
+            restart(cfg);
+        }
+    }
 }
 
 fn show_menu(hwnd: HWND) {
@@ -99,7 +165,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(ID_STATUS, "Status…", MF_STRING);
         add(ID_PAIR, "Pair phone…", MF_STRING);
-        add(ID_SETTINGS, "Settings…", MF_GRAYED);
+        add(ID_SETTINGS, "Settings…", MF_STRING);
         add(
             ID_FORGET,
             "Forget phone",
@@ -167,6 +233,7 @@ fn on_command(hwnd: HWND, id: u32) {
                 pair_window::open(tx);
             }
         }
+        ID_SETTINGS => settings_window::open(),
         ID_FORGET => forget(hwnd),
         ID_QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
@@ -244,6 +311,7 @@ pub fn run(daemon: Daemon) {
             hwnd,
             daemon: Some(daemon),
             last: StatusSnapshot::default(),
+            pending: None,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             show_status: RegisterWindowMessageW(SHOW_STATUS_MSG),
         }));
