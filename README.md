@@ -202,6 +202,8 @@ Windows 11 only (x64). `phonecam.exe` is a tray app running the same receiver co
 
 Settings live in `%APPDATA%\phonecam\config.toml` (same format as Linux; the Settings window writes `width`, `height`, `bitrate`, `[level]` and `phone`), the pairing in `%APPDATA%\phonecam\pairing.json`, the log in `%LOCALAPPDATA%\phonecam\phonecam.log`, the picture size the DLL advertises in `C:\ProgramData\phonecam\output-size.txt` and the DLL's log in `C:\ProgramData\phonecam\vcam\vcam.log` (writable only by SYSTEM, LocalService and Administrators).
 
+Security note: the shared section is readable and writable by every interactive user on the PC (the camera DLL runs as LocalService and cannot tell which Windows account registered the camera). On a PC with several signed-in accounts another account could read the frames, feed its own into the camera, or keep the phone streaming. phonecam targets personal one-account PCs; separating accounts would need a broker service.
+
 ### Building
 
 Cross-built on Linux in Docker (mingw-w64, `x86_64-pc-windows-gnu`, NSIS); nothing to install on the host besides Docker:

@@ -1,4 +1,5 @@
 //! The media source (`IMFMediaSourceEx`) with its one stream.
+use crate::LockAny;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, S_OK};
@@ -64,14 +65,13 @@ impl Source {
 
     /// After `Shutdown` the source answers MF_E_SHUTDOWN to everything.
     pub fn is_shut_down(&self) -> bool {
-        self.queue.lock().map(|q| q.is_none()).unwrap_or(true)
+        self.queue.lock_any().is_none()
     }
 
     fn queue(&self) -> Result<IMFMediaEventQueue> {
         self.queue
-            .lock()
-            .ok()
-            .and_then(|q| q.clone())
+            .lock_any()
+            .clone()
             .ok_or_else(|| MF_E_SHUTDOWN.into())
     }
 
@@ -178,7 +178,7 @@ impl IMFMediaSource_Impl for Source_Impl {
     }
     fn Shutdown(&self) -> Result<()> {
         guard("Source::Shutdown", || {
-            let q = self.queue.lock().ok().and_then(|mut q| q.take());
+            let q = self.queue.lock_any().take();
             let Some(q) = q else {
                 return Err(MF_E_SHUTDOWN.into());
             };

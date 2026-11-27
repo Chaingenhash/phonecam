@@ -2,6 +2,7 @@
 //! load when over 1 MB. Logging never fails the caller. The `vcam` folder is
 //! writable only by SYSTEM, LocalService and Administrators (installer), so a
 //! standard user cannot redirect these writes.
+use crate::LockAny;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ pub fn shared_dir() -> PathBuf {
 
 pub fn line(msg: &str) {
     let path = shared_dir().join("vcam").join("vcam.log");
-    let _g = LOCK.lock();
+    let _g = LOCK.lock_any();
     TRIM.call_once(|| {
         if std::fs::metadata(&path)
             .map(|m| m.len() > MAX_BYTES)

@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 use windows_core::HSTRING;
 
 use super::shm_sink::{watch_consumers, SharedMemSink};
-use super::vcam::VirtualCamera;
+use super::vcam::CameraService;
 use super::{instance, logging, tray};
 use crate::config::{config_path, load_config, pairing_path, Config};
 use crate::daemon::{self, load_pairing_or_unpaired, DaemonHandle, DaemonSender};
@@ -33,6 +33,15 @@ impl Daemon {
     /// Starts the receiver with `cfg`; tells the DLL the picture size.
     pub fn start(cfg: &Config) -> anyhow::Result<Daemon> {
         let dc = daemon_config(&Overrides::default(), cfg, &pairing_path()?)?;
+        if !frameshare::frame_fits(dc.width, dc.height) {
+            anyhow::bail!(
+                "picture size {}x{} is too large: phonecam on Windows supports up to {}x{}",
+                dc.width,
+                dc.height,
+                frameshare::MAX_W,
+                frameshare::MAX_H
+            );
+        }
         let size_file = shared_dir().join("output-size.txt");
         if let Err(e) = std::fs::write(
             &size_file,
@@ -76,23 +85,6 @@ impl Daemon {
     }
 }
 
-/// Registers the camera, retrying for ~10 s: at login (or right after the
-/// Frame Server service restarts) the first attempts can fail.
-pub fn register_camera() -> windows_core::Result<VirtualCamera> {
-    let mut last = None;
-    for attempt in 1..=10 {
-        match VirtualCamera::register() {
-            Ok(c) => return Ok(c),
-            Err(e) => {
-                warn!("registering the virtual camera failed (attempt {attempt}): {e}");
-                last = Some(e);
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-        }
-    }
-    Err(last.unwrap_or_else(windows_core::Error::empty))
-}
-
 fn fatal(msg: &str) -> ! {
     error!("{msg}");
     unsafe {
@@ -122,7 +114,15 @@ pub fn run() {
         .unwrap_or_else(|e| fatal(&format!("phonecam could not start:\n\n{e:#}")));
     // After Daemon::start: it writes output-size.txt, which the DLL reads
     // when Windows builds the camera's source.
-    let camera = register_camera().unwrap_or_else(|e| {
+    // The GUI thread is a single-threaded apartment (shell APIs expect it);
+    // the camera lives on its own MTA thread (CameraService).
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    let camera = CameraService::start().unwrap_or_else(|e| {
         fatal(&format!(
             "phonecam needs Windows 11 and a complete installation.\n\n{e}"
         ))

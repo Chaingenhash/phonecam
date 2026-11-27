@@ -77,7 +77,7 @@ pub fn open() {
         let _ = InitCommonControlsEx(&icc);
     }
     ui::register_class(CLASS, Some(wndproc));
-    let hwnd = ui::top_window(CLASS, "phonecam settings", 460, 300);
+    let hwnd = ui::top_window(CLASS, "phonecam settings", 460, 336);
     let f = ui::ui_font(hwnd, false, 1.0);
     let label = |t: &str, y: i32| ui::control(hwnd, w!("STATIC"), t, 0, 16, y + 3, 110, 22, 0, f);
     let radio = |t: &str, x: i32, y: i32, wd: i32, id: i32, first: bool| {
@@ -167,14 +167,15 @@ pub fn open() {
         0,
         f,
     );
-    let message = ui::control(hwnd, w!("STATIC"), "", 0, 16, 252, 200, 40, 0, f);
+    // Own row, full width: room for the address error in two lines.
+    let message = ui::control(hwnd, w!("STATIC"), "", 0, 16, 250, 428, 40, 0, f);
     ui::control(
         hwnd,
         w!("BUTTON"),
         "Save",
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         248,
-        260,
+        296,
         96,
         28,
         ID_SAVE,
@@ -186,7 +187,7 @@ pub fn open() {
         "Cancel",
         WS_TABSTOP.0,
         352,
-        260,
+        296,
         96,
         28,
         ID_CANCEL,
@@ -264,7 +265,7 @@ fn save(s: &State) -> bool {
     if let Err(e) = new.apply_to(&mut cfg) {
         ui::show(s.adv_label, true);
         ui::show(s.phone, true);
-        ui::set_text(s.message, &format!("Phone address: {e:#}"));
+        ui::set_text(s.message, &format!("{e:#}"));
         return false;
     }
     if let Err(e) = save_config(&path, &cfg) {

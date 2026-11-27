@@ -160,11 +160,15 @@ fn start(s: &mut State, phone_id: Option<String>) {
     std::thread::spawn(move || {
         let r = sender.pair_with(
             phone_id,
-            |code| target.post(WM_PAIR_CODE, ui::boxed(code.to_string())),
+            |code| {
+                if !cancel.load(Ordering::SeqCst) {
+                    target.post_box(WM_PAIR_CODE, code.to_string());
+                }
+            },
             || cancel.load(Ordering::SeqCst),
         );
         if !cancel.load(Ordering::SeqCst) {
-            target.post(WM_PAIR_DONE, ui::boxed(r));
+            target.post_box(WM_PAIR_DONE, r);
         }
     });
 }

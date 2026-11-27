@@ -1,4 +1,5 @@
 //! The activator Frame Server creates through the class factory.
+use crate::LockAny;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::E_POINTER;
@@ -38,10 +39,7 @@ impl IMFActivate_Impl for Activator_Impl {
                 return Err(E_POINTER.into());
             }
             unsafe { *ppv = std::ptr::null_mut() };
-            let mut slot = self
-                .source
-                .lock()
-                .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+            let mut slot = self.source.lock_any();
             // A source Frame Server shut down earlier is dead: build a new one.
             if slot.as_ref().is_none_or(|s| s.is_shut_down()) {
                 *slot = Some(Source::create(&self.attrs)?);
@@ -55,7 +53,8 @@ impl IMFActivate_Impl for Activator_Impl {
         Ok(())
     }
     fn DetachObject(&self) -> Result<()> {
-        if let Ok(mut s) = self.source.lock() {
+        {
+            let mut s = self.source.lock_any();
             *s = None;
         }
         Ok(())

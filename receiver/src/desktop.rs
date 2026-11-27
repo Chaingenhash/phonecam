@@ -110,7 +110,11 @@ impl Settings {
         let phone = Some(self.phone.trim().to_string()).filter(|p| !p.is_empty());
         let mut next = c.clone();
         next.phone = phone;
-        next.phone_addr()?;
+        if next.phone_addr().is_err() {
+            anyhow::bail!(
+                "The phone address must be an IP address, like 192.168.1.20 (or leave it empty)"
+            );
+        }
         next.width = Some(self.size.0);
         next.height = Some(self.size.1);
         next.bitrate = Some(self.quality.bitrate());
@@ -279,7 +283,12 @@ mod tests {
                 size: (1920, 1080),
                 ..Settings::from_config(&c)
             };
-            assert!(s.apply_to(&mut c).is_err(), "{bad}");
+            let e = s.apply_to(&mut c).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                "The phone address must be an IP address, like 192.168.1.20 (or leave it empty)",
+                "{bad}"
+            );
             assert_eq!(c, before, "{bad}");
         }
     }

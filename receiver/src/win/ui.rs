@@ -259,9 +259,18 @@ impl SendHwnd {
     pub fn of(h: HWND) -> SendHwnd {
         SendHwnd(h.0 as isize)
     }
-    pub fn post(self, msg: u32, l: LPARAM) {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), l);
+    pub fn post(self, msg: u32, l: LPARAM) -> bool {
+        unsafe { PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), l).is_ok() }
+    }
+
+    /// Posts `v` boxed (see [`boxed`]); frees it again if the window is gone.
+    pub fn post_box<T>(self, msg: u32, v: T) -> bool {
+        let l = boxed(v);
+        let ok = self.post(msg, l);
+        if !ok {
+            // SAFETY: `l` came from `boxed::<T>` and was not delivered.
+            drop(unsafe { unbox::<T>(l) });
         }
+        ok
     }
 }

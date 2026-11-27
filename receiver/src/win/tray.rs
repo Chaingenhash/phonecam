@@ -1,5 +1,9 @@
 //! The tray icon, its menu and the hidden window that owns them.
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -11,12 +15,13 @@ use windows_core::{w, HSTRING, PCWSTR};
 
 use log::{error, info};
 
-use super::app::{register_camera, Daemon};
-use super::vcam::VirtualCamera;
+use super::app::Daemon;
+use super::ui::SendHwnd;
+use super::vcam::CameraService;
 use super::{pair_window, settings_window, status_window, ui};
 use crate::cli::format_status;
 use crate::config::Config;
-use crate::daemon::DaemonInput;
+use crate::daemon::{DaemonInput, DaemonSender};
 use crate::desktop::{
     apply_plan, camera_maybe_in_use, status_from_reply, tray_line, ApplyWhen, Settings,
 };
@@ -27,7 +32,8 @@ pub const CLASS: PCWSTR = w!("phonecam-tray");
 pub const SHOW_STATUS_MSG: PCWSTR = w!("phonecam-show-status");
 
 const WM_TRAY: u32 = WM_APP + 1;
-const TIMER_STATUS: usize = 1;
+/// A status poll's result (boxed `Option<StatusSnapshot>`).
+const WM_STATUS: u32 = WM_APP + 4;
 const ID_STATE: u32 = 10;
 const ID_STATUS: u32 = 11;
 const ID_PAIR: u32 = 12;
@@ -40,7 +46,9 @@ struct App {
     daemon: Option<Daemon>,
     /// Re-registered when the picture size changes: Frame Server keeps a
     /// source (and its media type) alive across calls otherwise.
-    camera: Option<VirtualCamera>,
+    camera: CameraService,
+    /// The daemon the status poller asks (replaced on restart).
+    poll_target: Arc<Mutex<Option<DaemonSender>>>,
     last: StatusSnapshot,
     taskbar_created: u32,
     show_status: u32,
@@ -107,26 +115,19 @@ fn restart(cfg: Config, owner: Option<HWND>) {
         .is_some_and(|s| Some(s) != old_size);
     APP.with_borrow_mut(|a| {
         if let Some(a) = a.as_mut() {
+            *a.poll_target.lock().unwrap_or_else(|e| e.into_inner()) =
+                daemon.as_ref().map(Daemon::sender);
             a.daemon = daemon;
             a.config = running_cfg;
             a.pending = None;
-            if resized {
-                // Drop (Remove) first: Frame Server then builds a new source
-                // with the new size.
-                a.camera = None;
-            }
         }
     });
     if resized {
-        match register_camera() {
-            Ok(c) => {
-                info!("virtual camera registered again for the new size");
-                APP.with_borrow_mut(|a| {
-                    if let Some(a) = a.as_mut() {
-                        a.camera = Some(c);
-                    }
-                });
-            }
+        // Frame Server keeps a source (and its size) alive across calls:
+        // remove and register the camera so it builds a new one.
+        let r = APP.with_borrow(|a| a.as_ref().map(|a| a.camera.reregister()));
+        match r.unwrap_or(Ok(())) {
+            Ok(()) => info!("virtual camera registered again for the new size"),
             Err(e) => {
                 error!("cannot register the virtual camera: {e}");
                 error_box(owner, &format!("Phone Camera could not be set up again; quit phonecam and start it again.\n\n{e}"));
@@ -191,16 +192,21 @@ fn tooltip(s: &StatusSnapshot) -> String {
     format!("phonecam – {}", tray_line(s))
 }
 
+/// Asks the daemon now (user actions); the 1 s poll runs on its own thread.
 fn refresh() {
     let sender = APP.with_borrow(|a| {
         a.as_ref()
             .and_then(|a| a.daemon.as_ref().map(|d| d.sender()))
     });
-    let Some(tx) = sender else { return };
-    // No answer: keep showing the last state, and never treat it as idle.
-    let Some(snap) = status_from_reply(tx.request(StatusRequest::Status, None)) else {
-        return;
-    };
+    if let Some(tx) = sender {
+        on_status(status_from_reply(tx.request(StatusRequest::Status, None)));
+    }
+}
+
+/// A status result. `None` (no answer): keep showing the last state, and
+/// never treat it as idle.
+fn on_status(snap: Option<StatusSnapshot>) {
+    let Some(snap) = snap else { return };
     APP.with_borrow_mut(|a| {
         if let Some(a) = a.as_mut() {
             if tooltip(&a.last) != tooltip(&snap) {
@@ -220,6 +226,32 @@ fn refresh() {
             restart(cfg, None);
         }
     }
+}
+
+/// Polls the daemon every second off the GUI thread (a slow daemon must not
+/// freeze the tray) and posts each result to `hwnd`.
+fn spawn_poller(
+    hwnd: HWND,
+    target: Arc<Mutex<Option<DaemonSender>>>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let to = SendHwnd::of(hwnd);
+    std::thread::Builder::new()
+        .name("status-poll".into())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let tx = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(tx) = tx {
+                    let snap = status_from_reply(tx.request(StatusRequest::Status, None));
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    to.post_box(WM_STATUS, snap);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })
+        .ok()
 }
 
 fn show_menu(hwnd: HWND) {
@@ -330,8 +362,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 on_command(hwnd, (wp.0 & 0xffff) as u32);
                 LRESULT(0)
             }
-            WM_TIMER => {
-                refresh();
+            WM_STATUS => {
+                let snap: Option<StatusSnapshot> = ui::unbox(lp);
+                on_status(snap);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -359,8 +392,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Shows the tray icon and runs the message loop until Quit; then stops
 /// the daemon.
-pub fn run(daemon: Daemon, camera: VirtualCamera, config: Config) {
+pub fn run(daemon: Daemon, camera: CameraService, config: Config) {
     ui::register_class(CLASS, Some(wndproc));
+    let poll_target = Arc::new(Mutex::new(Some(daemon.sender())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let poller;
     unsafe {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -380,7 +416,8 @@ pub fn run(daemon: Daemon, camera: VirtualCamera, config: Config) {
         APP.set(Some(App {
             hwnd,
             daemon: Some(daemon),
-            camera: Some(camera),
+            camera,
+            poll_target: poll_target.clone(),
             last: StatusSnapshot::default(),
             pending: None,
             config,
@@ -388,8 +425,7 @@ pub fn run(daemon: Daemon, camera: VirtualCamera, config: Config) {
             show_status: RegisterWindowMessageW(SHOW_STATUS_MSG),
         }));
         let _ = Shell_NotifyIconW(NIM_ADD, &notify_data(hwnd, "phonecam"));
-        SetTimer(Some(hwnd), TIMER_STATUS, 1000, None);
-        refresh();
+        poller = spawn_poller(hwnd, poll_target, stop.clone());
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if !IsDialogMessageW(
@@ -403,17 +439,29 @@ pub fn run(daemon: Daemon, camera: VirtualCamera, config: Config) {
             }
         }
     }
+    stop.store(true, Ordering::SeqCst);
+    if let Some(p) = poller {
+        let _ = p.join();
+    }
     if let Some(d) = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.daemon.take())) {
         d.stop();
     }
+    // Removes the camera (CameraService's Drop).
+    APP.set(None);
 }
 
-/// Asks the running phonecam.exe to open its Status window.
+/// Asks the running phonecam.exe to open its Status window. Waits up to
+/// 15 s for its tray window: it may still be starting (camera registration
+/// retries for ~10 s at sign-in).
 pub fn signal_running_instance() {
-    unsafe {
-        if let Ok(h) = FindWindowW(CLASS, None) {
-            let m = RegisterWindowMessageW(SHOW_STATUS_MSG);
-            let _ = PostMessageW(Some(h), m, WPARAM(0), LPARAM(0));
+    for _ in 0..60 {
+        unsafe {
+            if let Ok(h) = FindWindowW(CLASS, None) {
+                let m = RegisterWindowMessageW(SHOW_STATUS_MSG);
+                let _ = PostMessageW(Some(h), m, WPARAM(0), LPARAM(0));
+                return;
+            }
         }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }

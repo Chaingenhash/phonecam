@@ -76,5 +76,9 @@ opens the log files — send `phonecam.log` to whoever gave you phonecam.
 ## Updates and removing
 
 - **Update:** run the newer `phonecam-setup-x.y.z.exe`; the pairing is kept.
+  Setup closes phonecam (for every Windows account on the computer) and
+  starts it again for you; other accounts get it back when they next sign in.
+  A call that is using the camera loses the picture while setup runs.
 - **Remove:** Settings → Apps → Installed apps → phonecam → Uninstall. Tick
-  **Also remove settings and pairing** to remove everything.
+  **Also remove settings and pairing** to remove everything (for every
+  Windows account on the computer).

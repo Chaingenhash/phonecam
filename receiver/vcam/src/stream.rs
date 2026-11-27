@@ -1,4 +1,5 @@
 //! The single video stream (`IMFMediaStream2`).
+use crate::LockAny;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_POINTER, S_OK};
@@ -89,7 +90,8 @@ impl Stream {
     }
 
     pub fn set_source(&self, source: IMFMediaSource) {
-        if let Ok(mut st) = self.st.lock() {
+        {
+            let mut st = self.st.lock_any();
             st.source = Some(source);
         }
     }
@@ -99,26 +101,17 @@ impl Stream {
     }
 
     pub fn set_allocator(&self, a: &windows_core::IUnknown) -> Result<()> {
-        let mut st = self
-            .st
-            .lock()
-            .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+        let mut st = self.st.lock_any();
         st.allocator = Some(a.cast()?);
         Ok(())
     }
 
     pub fn is_running(&self) -> bool {
-        self.st
-            .lock()
-            .map(|s| s.state != MF_STREAM_STATE_STOPPED)
-            .unwrap_or(false)
+        self.st.lock_any().state != MF_STREAM_STATE_STOPPED
     }
 
     pub fn start(&self, media_type: Option<&IMFMediaType>) -> Result<()> {
-        let mut st = self
-            .st
-            .lock()
-            .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+        let mut st = self.st.lock_any();
         let (Some(queue), Some(alloc)) = (st.queue.clone(), st.allocator.clone()) else {
             return Err(MF_E_SHUTDOWN.into());
         };
@@ -148,10 +141,7 @@ impl Stream {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut st = self
-            .st
-            .lock()
-            .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+        let mut st = self.st.lock_any();
         let (Some(queue), Some(alloc)) = (st.queue.clone(), st.allocator.clone()) else {
             return Err(MF_E_SHUTDOWN.into());
         };
@@ -171,7 +161,8 @@ impl Stream {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut st) = self.st.lock() {
+        {
+            let mut st = self.st.lock_any();
             if let Some(q) = st.queue.take() {
                 let _ = unsafe { q.Shutdown() };
             }
@@ -184,18 +175,15 @@ impl Stream {
 
     fn queue(&self) -> Result<IMFMediaEventQueue> {
         self.st
-            .lock()
-            .ok()
-            .and_then(|s| s.queue.clone())
+            .lock_any()
+            .queue
+            .clone()
             .ok_or_else(|| MF_E_SHUTDOWN.into())
     }
 
     /// One frame into an allocator sample.
     fn produce(&self, token: Option<&windows_core::IUnknown>) -> Result<()> {
-        let mut st = self
-            .st
-            .lock()
-            .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+        let mut st = self.st.lock_any();
         let (Some(queue), Some(alloc)) = (st.queue.clone(), st.allocator.clone()) else {
             return Err(MF_E_SHUTDOWN.into());
         };
@@ -286,9 +274,9 @@ impl IMFMediaEventGenerator_Impl for Stream_Impl {
 impl IMFMediaStream_Impl for Stream_Impl {
     fn GetMediaSource(&self) -> Result<IMFMediaSource> {
         self.st
-            .lock()
-            .ok()
-            .and_then(|s| s.source.clone())
+            .lock_any()
+            .source
+            .clone()
             .ok_or_else(|| MF_E_SHUTDOWN.into())
     }
     fn GetStreamDescriptor(&self) -> Result<IMFStreamDescriptor> {
@@ -303,17 +291,14 @@ impl IMFMediaStream2_Impl for Stream_Impl {
     fn SetStreamState(&self, value: MF_STREAM_STATE) -> Result<()> {
         log::line(&format!("SetStreamState {}", value.0));
         guard("SetStreamState", || {
-            let cur = self
-                .st
-                .lock()
-                .map(|s| s.state)
-                .unwrap_or(MF_STREAM_STATE_STOPPED);
+            let cur = self.st.lock_any().state;
             if cur == value {
                 return Ok(());
             }
             match value {
                 MF_STREAM_STATE_PAUSED if cur == MF_STREAM_STATE_RUNNING => {
-                    if let Ok(mut s) = self.st.lock() {
+                    {
+                        let mut s = self.st.lock_any();
                         s.state = value;
                     }
                     Ok(())
@@ -325,11 +310,7 @@ impl IMFMediaStream2_Impl for Stream_Impl {
         })
     }
     fn GetStreamState(&self) -> Result<MF_STREAM_STATE> {
-        Ok(self
-            .st
-            .lock()
-            .map(|s| s.state)
-            .unwrap_or(MF_STREAM_STATE_STOPPED))
+        Ok(self.st.lock_any().state)
     }
 }
 

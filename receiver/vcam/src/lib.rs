@@ -25,6 +25,19 @@ pub const CLSID_PHONECAM_VCAM: GUID = GUID::from_u128(0x11febcb2_31db_44ac_8740_
 /// Frame rate offered to apps.
 pub const FPS: u32 = 30;
 
+/// `Mutex::lock` that ignores poisoning: a panic caught by [`guard`] must not
+/// leave the stream unusable until Frame Server restarts.
+pub(crate) trait LockAny<T> {
+    fn lock_any(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockAny<T> for std::sync::Mutex<T> {
+    fn lock_any(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Runs `f`, turning a panic into `E_UNEXPECTED` (and a log line).
 pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {

@@ -137,8 +137,20 @@ Section "un.phonecam" UnSecMain
   Pop $0
 SectionEnd
 
-Section /o "un.Also remove settings and pairing" UnSecSettings
-  SetShellVarContext current
-  RMDir /r "$APPDATA\phonecam"
-  RMDir /r "$LOCALAPPDATA\phonecam"
+Section /o "un.Also remove settings and pairing (all Windows accounts)" UnSecSettings
+  ; The uninstaller runs elevated, maybe as another account (UAC with an
+  ; administrator's password): remove phonecam's folders from every profile.
+  SetRegView 64
+  StrCpy $0 0
+  loop:
+    EnumRegKey $1 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" $0
+    StrCmp $1 "" done
+    IntOp $0 $0 + 1
+    ReadRegStr $2 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$1" "ProfileImagePath"
+    StrCmp $2 "" loop
+    ExpandEnvStrings $2 $2
+    RMDir /r "$2\AppData\Roaming\phonecam"
+    RMDir /r "$2\AppData\Local\phonecam"
+    Goto loop
+  done:
 SectionEnd

@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"PCF1");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const HEADER_BYTES: usize = 4096;
 pub const MAX_W: u32 = 1920;
 pub const MAX_H: u32 = 1080;
@@ -28,9 +28,8 @@ pub const STALE_MS: u64 = 2000;
 pub struct Header {
     pub magic: AtomicU32,
     pub version: AtomicU32,
-    /// Size of the frame in `latest` (writer).
-    pub width: AtomicU32,
-    pub height: AtomicU32,
+    /// Size of the frame in each slot, `width << 32 | height` (writer).
+    pub slot_size: [AtomicU64; 2],
     /// Slot (0 or 1) holding the newest complete frame (writer).
     pub latest: AtomicU32,
     /// Frames published so far; 0 = none yet (writer).
@@ -97,19 +96,23 @@ impl Shared {
         h.magic.store(MAGIC, Ordering::Release);
     }
 
-    /// Writer: publish one NV12 frame (`nv12.len() == width*height*3/2`,
-    /// at most `SLOT_BYTES`; longer input is truncated).
-    pub fn write_frame(&self, width: u32, height: u32, nv12: &[u8], now_ms: u64) {
+    /// Writer: publish one NV12 frame (`nv12.len() == width*height*3/2`).
+    /// A size that does not fit a slot ([`frame_fits`]) is not published:
+    /// `false`.
+    pub fn write_frame(&self, width: u32, height: u32, nv12: &[u8], now_ms: u64) -> bool {
+        if !frame_fits(width, height) {
+            return false;
+        }
         let h = self.header();
         let next = 1 - (h.latest.load(Ordering::Acquire) & 1);
-        let n = nv12.len().min(SLOT_BYTES);
+        let n = nv12.len().min(frame_bytes(width, height));
         // SAFETY: n <= SLOT_BYTES; source and slot do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.slot(next), n) };
-        h.width.store(width, Ordering::Relaxed);
-        h.height.store(height, Ordering::Relaxed);
+        h.slot_size[next as usize].store(((width as u64) << 32) | height as u64, Ordering::Release);
         h.latest.store(next, Ordering::Release);
         h.frame_seq.fetch_add(1, Ordering::AcqRel);
         h.writer_heartbeat_ms.store(now_ms, Ordering::Release);
+        true
     }
 
     /// Writer: running streams, 0 if the section is not stamped or the DLL's
@@ -140,12 +143,15 @@ impl Shared {
             if seq == 0 {
                 return None;
             }
-            let slot = h.latest.load(Ordering::Acquire);
-            let (width, height) = (
-                h.width.load(Ordering::Relaxed),
-                h.height.load(Ordering::Relaxed),
-            );
-            let n = ((width as usize) * (height as usize) * 3 / 2).min(SLOT_BYTES);
+            let slot = h.latest.load(Ordering::Acquire) & 1;
+            // The size belongs to the slot: a publish to the other slot
+            // cannot pair these pixels with another frame's size.
+            let size = h.slot_size[slot as usize].load(Ordering::Acquire);
+            let (width, height) = ((size >> 32) as u32, size as u32);
+            if !frame_fits(width, height) {
+                return None;
+            }
+            let n = frame_bytes(width, height);
             out.resize(n, 0);
             // SAFETY: n <= SLOT_BYTES; `out` holds n bytes.
             unsafe { std::ptr::copy_nonoverlapping(self.slot(slot), out.as_mut_ptr(), n) };
@@ -171,6 +177,17 @@ impl Shared {
             .dll_heartbeat_ms
             .store(now_ms, Ordering::Release);
     }
+}
+
+/// Whether a `width`x`height` NV12 frame fits a slot: even sides,
+/// 2..=MAX_W by 2..=MAX_H.
+pub fn frame_fits(width: u32, height: u32) -> bool {
+    let ok = |v: u32, max: u32| (2..=max).contains(&v) && v.is_multiple_of(2);
+    ok(width, MAX_W) && ok(height, MAX_H)
+}
+
+fn frame_bytes(width: u32, height: u32) -> usize {
+    (width as usize) * (height as usize) * 3 / 2
 }
 
 /// Packed YUYV (4:2:2) to NV12 (4:2:0): Y copied, each chroma sample the
@@ -220,8 +237,7 @@ pub fn scale_nv12_nearest(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: 
 pub fn read_output_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.trim().split_once('x')?;
     let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
-    let ok = |v: u32, max: u32| (2..=max).contains(&v) && v.is_multiple_of(2);
-    (ok(w, MAX_W) && ok(h, MAX_H)).then_some((w, h))
+    frame_fits(w, h).then_some((w, h))
 }
 
 pub fn format_output_size(width: u32, height: u32) -> String {
@@ -379,5 +395,57 @@ mod tests {
         assert_eq!(&double[..8], &[0, 0, 1, 1, 2, 2, 3, 3]);
         assert_eq!(&double[24..32], &[4, 4, 5, 5, 6, 6, 7, 7]);
         assert_eq!(&double[32..40], &[100, 200, 100, 200, 110, 210, 110, 210]);
+    }
+
+    #[test]
+    fn frame_fits_limits() {
+        assert!(frame_fits(1280, 720));
+        assert!(frame_fits(1920, 1080));
+        assert!(frame_fits(2, 2));
+        assert!(!frame_fits(0, 0));
+        assert!(!frame_fits(1281, 720));
+        assert!(!frame_fits(2560, 1440));
+        assert!(!frame_fits(1920, 1082));
+    }
+
+    #[test]
+    fn writer_skips_frames_that_do_not_fit() {
+        let mut sec = Section::new();
+        let sh = sec.shared();
+        sh.init();
+        assert!(!sh.write_frame(2560, 1440, &[0u8; 64], 1));
+        assert!(!sh.write_frame(0, 0, &[], 1));
+        assert_eq!(sh.read_frame(&mut Vec::new()), None);
+        assert!(sh.write_frame(64, 32, &pattern(64 * 32 * 3 / 2, 1), 1));
+    }
+
+    #[test]
+    fn reader_rejects_bad_dimensions() {
+        let mut sec = Section::new();
+        let sh = sec.shared();
+        sh.init();
+        sh.write_frame(64, 32, &pattern(64 * 32 * 3 / 2, 1), 1);
+        let slot = sh.header().latest.load(Ordering::Acquire) as usize;
+        for (w, h) in [(0u64, 0u64), (63, 32), (4096, 2160)] {
+            sh.header().slot_size[slot].store((w << 32) | h, Ordering::Release);
+            assert_eq!(sh.read_frame(&mut Vec::new()), None, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn dimensions_belong_to_the_slot_read() {
+        let mut sec = Section::new();
+        let sh = sec.shared();
+        sh.init();
+        let a = pattern(64 * 32 * 3 / 2, 1);
+        sh.write_frame(64, 32, &a, 1);
+        let slot_a = sh.header().latest.load(Ordering::Acquire);
+        sh.write_frame(32, 16, &pattern(32 * 16 * 3 / 2, 2), 2);
+        // A reader that loaded `latest` just before the second publish.
+        sh.header().latest.store(slot_a, Ordering::Release);
+        let mut out = Vec::new();
+        let info = sh.read_frame(&mut out).unwrap();
+        assert_eq!((info.width, info.height), (64, 32));
+        assert_eq!(out, a);
     }
 }
