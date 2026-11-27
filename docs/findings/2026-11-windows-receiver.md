@@ -67,3 +67,32 @@
 - A second phonecam.exe logs "already running" and makes the first open
   its Status window. (Note: a scheduled task does not start a second copy of
   itself; test with a second task.)
+
+## Settings (Task 8)
+
+- Settings window renders and saves; a bad phone address (`abc`) is refused
+  with the error under the field (user).
+- Smoothing changed during a call applies at once (`horizon lock smoothing
+  2.0 s` in the log).
+- Picture size: Frame Server keeps the camera's media source (and its single
+  media type) alive across calls, so restarting the receiver at a new size
+  left apps on the old size (`frame 1920x1080 does not match stream
+  1280x720`, frozen picture). Fix: when the size changes the app removes and
+  registers the virtual camera again, and Windows builds a new source; the
+  DLL also scales a mismatched frame (nearest neighbour) instead of dropping
+  it. Verified: idle switch to 1080p → Camera app at 1080p; switch during a
+  call → "Applies at the next call", applied after the camera was free and
+  the 10 s grace ended → next call at 1080p.
+- `phonecam.exe` must write `output-size.txt` before registering the camera
+  (the DLL reads it when the source is built); fixed.
+- Camera registration right after Frame Server restarts can fail; the app
+  retries for ~10 s before the error box (also covers late Frame Server
+  start at login).
+- Once the Camera app showed a "Phone Camera" loading screen after being
+  closed and reopened within the grace period at 1080p; not reproduced with
+  sample diagnostics in the DLL (it delivered samples normally in later
+  runs). The Camera app keeps the camera open in the background and
+  reconnects by itself after Frame Server restarts — a second app on the
+  camera then fails ("I/O error").
+- 1080p in the VM: decode+level+upscale is heavy on 2 vCPUs — latency p50
+  ~130–175 ms, p95 up to ~550 ms. Re-measure on a real PC.

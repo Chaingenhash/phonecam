@@ -20,7 +20,9 @@ pub fn init() {
     let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
         // Line-buffered: an error box + exit must not lose the last line.
-        b.target(env_logger::Target::Pipe(Box::new(std::io::LineWriter::new(f))));
+        b.target(env_logger::Target::Pipe(Box::new(
+            std::io::LineWriter::new(f),
+        )));
     }
     let _ = b.try_init();
 }
