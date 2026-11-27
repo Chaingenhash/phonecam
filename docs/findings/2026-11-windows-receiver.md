@@ -113,3 +113,15 @@
   remove settings and pairing" ticked the user must pair again (and in the VM
   re-enter the phone address: NAT, no mDNS).
 - The Pair window was too short for an error plus the instructions; enlarged.
+
+## Real Windows 11 PC (2026-11-27)
+
+- Install, pairing, phone found automatically, calls, 1080p: all fine.
+- Quit from the tray menu works.
+- Two apps on the camera at once works (Google Meet and Teams together); the
+  "I/O error" seen in the VM was specific to the VM / Windows Camera app.
+- Uninstall with "Also remove settings and pairing (all Windows accounts)"
+  works.
+- A Windows "let Claude access your camera?" prompt appeared at startup: that
+  is the Claude desktop app reacting to the new camera, not phonecam
+  (phonecam provides a camera and never asks to use one).
