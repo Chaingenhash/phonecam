@@ -48,3 +48,22 @@
 - openh264 is C++: the cross build links libstdc++ statically
   (`CXXSTDLIB=static=stdc++`, `-L /opt/mingw-gcc`); without it the exe needed
   `libstdc++-6.dll` (STATUS_DLL_NOT_FOUND from the scheduled task).
+
+## Tray app with the phone (Task 7, Nothing A059, release APK)
+
+- Tray icon, menu, Pair window and Status window work in the VM (user).
+  Pairing from the tray: code shown, typed on the phone, "Paired with A059".
+- Windows **Camera** app (Media Foundation) shows the phone's levelled
+  picture; the phone starts within ~1 s of the app opening the camera and
+  stops 10 s (grace) after it closes.
+- RTP reaches the VM through Docker/QEMU NAT with the phone's source address
+  intact: `foreign=0`, loss 0 %.
+- Latency in the VM (2 vCPUs, software rendering, NAT): p50 95–122 ms,
+  p95 125–200 ms, stable over minutes; decode+write ~15 ms, warp ~10 ms.
+  Linux on the laptop: p50 ~80 ms. Indicative only.
+- Two DirectShow captures at once: the second ffmpeg fails with "I/O error"
+  (the first keeps running; the phone stops only after it ends). Known
+  limitation for now; two call apps at once are rare.
+- A second phonecam.exe logs "already running" and makes the first open
+  its Status window. (Note: a scheduled task does not start a second copy of
+  itself; test with a second task.)
