@@ -80,6 +80,10 @@ impl Source {
             pd.GetStreamDescriptorByIndex(0, &mut selected, &mut desc)?;
             let desc = desc.ok_or(E_POINTER)?;
             let running = self.stream.is_running();
+            log::line(&format!(
+                "Source::Start selected={} running={running}",
+                selected.as_bool()
+            ));
             if selected.as_bool() && !running {
                 self.descriptor.SelectStream(0)?;
                 let unk: windows_core::IUnknown = self.stream.to_interface();

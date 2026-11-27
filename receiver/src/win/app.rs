@@ -115,16 +115,18 @@ pub fn run() {
         tray::signal_running_instance();
         return;
     };
-    let camera = register_camera().unwrap_or_else(|e| {
-        fatal(&format!(
-            "phonecam needs Windows 11 and a complete installation.\n\n{e}"
-        ))
-    });
     let config = config_path()
         .and_then(|p| load_config(&p))
         .unwrap_or_else(|e| fatal(&format!("phonecam settings are invalid:\n\n{e:#}")));
     let daemon = Daemon::start(&config)
         .unwrap_or_else(|e| fatal(&format!("phonecam could not start:\n\n{e:#}")));
+    // After Daemon::start: it writes output-size.txt, which the DLL reads
+    // when Windows builds the camera's source.
+    let camera = register_camera().unwrap_or_else(|e| {
+        fatal(&format!(
+            "phonecam needs Windows 11 and a complete installation.\n\n{e}"
+        ))
+    });
     tray::run(daemon, camera);
     info!("quit");
 }

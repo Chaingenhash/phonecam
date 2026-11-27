@@ -24,6 +24,8 @@ struct State {
     buf: Vec<u8>,
     /// When the last sample went out (pacing).
     last: Option<std::time::Instant>,
+    /// Samples delivered since the stream started (diagnostics).
+    delivered: u64,
 }
 
 #[implement(IMFMediaStream2, IKsControl, IMFAttributes)]
@@ -79,6 +81,7 @@ impl Stream {
                     allocator: None,
                     feed: frames::Feed::new(),
                     last: None,
+                    delivered: 0,
                     buf: Vec::new(),
                 }),
             })
@@ -138,6 +141,7 @@ impl Stream {
         }
         st.state = MF_STREAM_STATE_RUNNING;
         st.last = None;
+        st.delivered = 0;
         frames::set_consumers(1);
         log::line(&format!("stream start {}x{}", self.width, self.height));
         Ok(())
@@ -234,6 +238,10 @@ impl Stream {
             }
             queue.QueueEventParamUnk(MEMediaSample.0 as u32, &GUID::zeroed(), S_OK, &sample)?;
         }
+        st.delivered += 1;
+        if st.delivered <= 3 || st.delivered % 300 == 0 {
+            log::line(&format!("sample {} delivered", st.delivered));
+        }
         Ok(())
     }
 }
@@ -293,6 +301,7 @@ impl IMFMediaStream_Impl for Stream_Impl {
 
 impl IMFMediaStream2_Impl for Stream_Impl {
     fn SetStreamState(&self, value: MF_STREAM_STATE) -> Result<()> {
+        log::line(&format!("SetStreamState {}", value.0));
         guard("SetStreamState", || {
             let cur = self
                 .st
