@@ -51,16 +51,17 @@ pub fn open(sender: DaemonSender) {
         return;
     }
     ui::register_class(CLASS, Some(wndproc));
-    let hwnd = ui::top_window(CLASS, "Pair phone", 440, 230);
+    let hwnd = ui::top_window(CLASS, "Pair phone", 440, 260);
     let font = ui::ui_font(hwnd, false, 1.0);
-    let text = ui::control(hwnd, w!("STATIC"), INTRO, 0, 16, 16, 408, 56, 0, font);
+    // Tall enough for an error line plus the instructions (4 lines).
+    let text = ui::control(hwnd, w!("STATIC"), INTRO, 0, 16, 16, 408, 96, 0, font);
     let code = ui::control(
         hwnd,
         w!("STATIC"),
         "",
         windows::Win32::System::SystemServices::SS_CENTER.0,
         16,
-        80,
+        116,
         408,
         56,
         0,
@@ -72,9 +73,9 @@ pub fn open(sender: DaemonSender) {
         "",
         WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32,
         16,
-        76,
+        116,
         408,
-        96,
+        86,
         0,
         font,
     );
@@ -84,7 +85,7 @@ pub fn open(sender: DaemonSender) {
         "Continue",
         BS_DEFPUSHBUTTON as u32,
         224,
-        188,
+        218,
         96,
         28,
         ID_OK,
@@ -96,7 +97,7 @@ pub fn open(sender: DaemonSender) {
         "Cancel",
         0,
         328,
-        188,
+        218,
         96,
         28,
         ID_CANCEL,
