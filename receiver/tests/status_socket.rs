@@ -47,6 +47,7 @@ fn snapshot() -> StatusSnapshot {
         usage_watch_lost: false,
         camera_blocked: false,
         level: None,
+        indicator: Some(phonecam::desktop::Indicator::Live),
     }
 }
 

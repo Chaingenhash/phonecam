@@ -81,6 +81,9 @@ pub struct StatusSnapshot {
     /// Horizon lock; absent from daemons without the feature.
     #[serde(default)]
     pub level: Option<LevelStatus>,
+    /// What a bar icon shows; absent from older daemons.
+    #[serde(default)]
+    pub indicator: Option<crate::desktop::Indicator>,
 }
 
 /// The horizon lock as `phonecam status` shows it.
@@ -113,6 +116,14 @@ mod tests {
         assert!(
             serde_json::from_str::<StatusRequest>(r#"{"cmd":"pair_code","code":"1"}"#).is_err()
         );
+    }
+
+    #[test]
+    fn snapshot_without_indicator_parses() {
+        let mut v = serde_json::to_value(StatusSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("indicator");
+        let s: StatusSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.indicator, None);
     }
 
     #[test]

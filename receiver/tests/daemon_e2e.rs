@@ -15,6 +15,7 @@ use phonecam::control::client::SessionEvent;
 use phonecam::control::crypto::Key32;
 use phonecam::control::pairing::Pairing;
 use phonecam::control::proto::{CameraInfo, CameraSettings, EdgeMode, Msg};
+use phonecam::desktop::Indicator;
 use phonecam::daemon::{self, Action, DaemonConfig, DaemonCore, DaemonInput, VideoReport};
 use phonecam::discovery::PhoneEndpoint;
 use phonecam::packetize::packetize;
@@ -1351,4 +1352,57 @@ fn set_smoothing_emits_action_clamped() {
     assert!(c
         .handle(DaemonInput::SetSmoothing(2.5), t0)
         .contains(&Action::Smoothing(2.5)));
+}
+
+#[test]
+fn snapshot_carries_indicator() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    assert_eq!(status(&c).indicator, Some(Indicator::Idle));
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    c.handle(started(7), t0 + s(2));
+    assert_eq!(status(&c).indicator, Some(Indicator::Live));
+}
+
+#[test]
+fn searching_turns_problem_after_5_s() {
+    let (mut c, t0) = core(Some(pairing()));
+    c.handle(DaemonInput::Usage(1), t0);
+    c.tick(t0 + s(4));
+    assert_eq!(status(&c).indicator, Some(Indicator::Starting));
+    c.tick(t0 + s(6));
+    assert_eq!(status(&c).indicator, Some(Indicator::Problem));
+}
+
+#[test]
+fn restart_now_when_idle() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    assert!(!c.restart_pending());
+    let acts = c.handle(DaemonInput::RestartWhenIdle, t0 + s(1));
+    assert!(acts.contains(&Action::Restart));
+    // Once.
+    assert!(!c.tick(t0 + s(2)).contains(&Action::Restart));
+}
+
+#[test]
+fn restart_waits_for_grace_end() {
+    let (mut c, t0) = connected("192.168.1.83:5005");
+    c.handle(DaemonInput::Usage(1), t0 + s(1));
+    c.handle(started(7), t0 + s(2));
+    assert!(!c
+        .handle(DaemonInput::RestartWhenIdle, t0 + s(3))
+        .contains(&Action::Restart));
+    // Grace: the phone still streams.
+    assert!(!c
+        .handle(DaemonInput::Usage(0), t0 + s(4))
+        .contains(&Action::Restart));
+    assert!(!c.tick(t0 + s(10)).contains(&Action::Restart));
+    c.tick(t0 + s(15)); // grace over → Stop sent
+    let acts = c.handle(
+        session(SessionEvent::Stopped {
+            reason: "requested".into(),
+        }),
+        t0 + s(15),
+    );
+    assert!(acts.contains(&Action::Restart));
+    assert!(c.restart_pending());
 }

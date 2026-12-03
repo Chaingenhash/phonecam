@@ -40,6 +40,7 @@ use anyhow::Context;
 use log::{debug, info, warn};
 
 use crate::card::Banner;
+use crate::desktop;
 use crate::config::LevelSettings;
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
@@ -148,6 +149,9 @@ pub enum DaemonInput {
     Video(VideoReport),
     /// New horizon-lock smoothing, seconds (clamped to 0..=5); applies at once.
     SetSmoothing(f32),
+    /// Saved settings need a restart: emit [`Action::Restart`] once no app
+    /// uses the camera and the phone has stopped streaming.
+    RestartWhenIdle,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +172,8 @@ pub enum Action {
     Banner(Banner),
     /// Use this horizon-lock smoothing from now on.
     Smoothing(f32),
+    /// Restart the daemon (saved settings); sent once, when the camera is free.
+    Restart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +241,12 @@ pub struct DaemonCore {
     banner_sent: Option<Banner>,
     /// When "latency sample out of range" was last logged.
     latency_warned: Option<Instant>,
+    /// [`Self::connection`] as last seen by `step`, and since when.
+    conn_seen: &'static str,
+    conn_since: Instant,
+    /// Saved settings wait for the camera to be free (then [`Action::Restart`]).
+    restart_pending: bool,
+    restart_sent: bool,
     /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
     base: (Instant, i64),
     now: Instant,
@@ -288,6 +300,10 @@ impl DaemonCore {
             blocked_retry_at: None,
             banner_sent: None,
             latency_warned: None,
+            conn_seen: "",
+            conn_since: base,
+            restart_pending: false,
+            restart_sent: false,
             base: (base, base_us),
             now: base,
         }
@@ -295,6 +311,11 @@ impl DaemonCore {
 
     pub fn pairing(&self) -> Option<&Pairing> {
         self.pairing.as_ref()
+    }
+
+    /// Saved settings are waiting for a restart.
+    pub fn restart_pending(&self) -> bool {
+        self.restart_pending
     }
 
     pub fn handle(&mut self, input: DaemonInput, now: Instant) -> Vec<Action> {
@@ -351,6 +372,7 @@ impl DaemonCore {
                 acts.push(Action::Smoothing(s));
             }
             DaemonInput::SetSmoothing(_) => {}
+            DaemonInput::RestartWhenIdle => self.restart_pending = true,
         }
         self.step(now, &mut acts);
         acts
@@ -643,6 +665,19 @@ impl DaemonCore {
         if !self.od.consumer_active() {
             self.streamed_for_consumer = false;
         }
+        let conn = self.connection();
+        if conn != self.conn_seen {
+            self.conn_seen = conn;
+            self.conn_since = now;
+        }
+        if self.restart_pending
+            && !self.restart_sent
+            && !self.od.consumer_active()
+            && !self.streaming
+        {
+            self.restart_sent = true;
+            acts.push(Action::Restart);
+        }
         let banner = self.banner();
         if self.banner_sent != Some(banner) {
             self.banner_sent = Some(banner);
@@ -733,7 +768,7 @@ impl DaemonCore {
             Conn::Idle => self.target().map(|a| a.ip()),
         };
         let ps = self.phone_stats;
-        StatusReply::Status(StatusSnapshot {
+        let mut snap = StatusSnapshot {
             phone: self.pairing.as_ref().map(|p| p.phone_name.clone()),
             phone_ip: phone_ip.map(|ip| ip.to_string()),
             paired: self.pairing.is_some(),
@@ -754,7 +789,16 @@ impl DaemonCore {
             usage_watch_lost: self.usage_watch_lost,
             camera_blocked: self.camera_blocked,
             level: Some(self.level_status()),
-        })
+            indicator: None,
+        };
+        // Not yet seen by `step`: it changed just now.
+        let held = if snap.connection == self.conn_seen {
+            self.now.saturating_duration_since(self.conn_since)
+        } else {
+            Duration::ZERO
+        };
+        snap.indicator = Some(desktop::indicator(&snap, held));
+        StatusReply::Status(snap)
     }
 
     /// Appended to the video thread's stats line.
@@ -1505,6 +1549,7 @@ impl Shell {
                     info!("horizon lock smoothing {s:.1} s");
                     let _ = self.video_tx.send(VideoCtl::Smoothing(s));
                 }
+                Action::Restart => info!("camera free: restarting for the saved settings"),
             }
         }
     }
