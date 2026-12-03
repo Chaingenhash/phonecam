@@ -70,6 +70,9 @@ The phone checks the code, so only the PC whose code you typed gets paired. A wr
 | `phonecam status [--json]` | phone, connection, consumer, latency, loss, phone stats |
 | `phonecam forget` | forget the paired phone |
 | `phonecam start` | allow streaming again after the phone stopped on an error (it streams as soon as an application uses the camera) |
+| `phonecam settings [--json]` | picture size, horizon lock, smoothing, quality |
+| `phonecam set KEY=VALUE…` | change them: `size=720p\|1080p`, `level=on\|off`, `smoothing=0..5` (seconds), `quality=lower\|normal\|high` (2 / 4 / 8 Mbps) |
+| `phonecam tray` | tray icon with the same settings, for desktops other than Omarchy |
 
 The client commands talk to the daemon over `$XDG_RUNTIME_DIR/phonecam.sock` (or `/run/user/$UID/phonecam.sock` when `XDG_RUNTIME_DIR` is unset; there is no `/tmp` fallback) and only to a daemon running as your own user; if the daemon is not running they say so (`systemctl --user start phonecam`).
 
@@ -131,6 +134,43 @@ Flags (they override the config file):
 | `--watch-usage` | off | log every consumer start/stop at info level |
 
 Set `RUST_LOG=debug` for more logging; stats are logged every 5 s. Until a phone streams, the device shows a colour-bar test card whose middle band says what the daemon is doing: `Connecting to phone...`, `Starting phone camera...`, `Phone connection lost - reconnecting...`, `Phone camera not paired - run: phonecam pair`, `Phone rejected this PC - run: phonecam pair`, `Phone camera error - see phonecam status`, or `NO SIGNAL` when idle (`cargo run --example card -- <dir>` writes them all as PPM images). During brief packet loss the last good frame stays on screen until the next keyframe (at most about a second); the placeholder returns when the stream stops for 0.5 s or nothing has decoded for 3 s.
+
+### Settings from the desktop
+
+`phonecam set`, the Omarchy bar widget and the tray all change `~/.config/phonecam/config.toml` through the daemon, which checks the new values first (a change the daemon could not start with is refused and the file is left alone) and writes only the keys you changed. Saving through them drops comments from the file.
+
+- **Smoothing** applies at once.
+- **Size, horizon lock and quality** need the daemon to restart, which it does by itself: at once when no app uses the camera, otherwise after the call ends (and the 10 s grace). Until then the widget and tray say "changes waiting for the next call".
+- A size given with `--width`/`--height` on the daemon's command line wins over the file; the widget then says the size is set by a command-line flag.
+
+### Bar widget (Omarchy)
+
+```bash
+packaging/omarchy/install.sh     # copies to ~/.config/omarchy/plugins/phonecam.camera and enables it
+```
+
+A camera icon on the right of the bar:
+
+| Icon | Means |
+|---|---|
+| camera, plain | idle: no app uses the camera |
+| camera, amber | an app wants the camera, the phone is starting |
+| camera, red | live: an app is showing the phone's picture |
+| warning sign | needs you: not paired, phone rejected this PC, camera blocked on the phone, an app is waiting and the phone has not answered for 5 s, or the camera-use watch failed |
+| camera crossed out | the daemon is not running |
+
+Click it for the panel: state, latency/fps/bitrate/temperature, the four settings, and **Pair…** (shows the code to type on the phone). The widget runs `phonecam` from `~/.cargo/bin` even when that is not on the PATH. Uninstall: `omarchy plugin disable phonecam.camera` and delete the folder.
+
+### Tray icon (other desktops)
+
+`phonecam tray` puts the same icon in any StatusNotifierItem tray (KDE, XFCE, Waybar's `tray` module, GNOME with the AppIndicator extension). Its menu shows the state and the settings, and has **Pair…** (the code comes up as a notification), **Status** and **Quit**. To start it with the session:
+
+```bash
+mkdir -p ~/.config/autostart
+sed "s|^Exec=phonecam|Exec=$HOME/.cargo/bin/phonecam|" packaging/linux/phonecam-tray.desktop > ~/.config/autostart/phonecam-tray.desktop
+```
+
+(the absolute path, because `~/.cargo/bin` is usually not on the session's PATH). On Omarchy use the bar widget instead.
 
 ## Android app
 

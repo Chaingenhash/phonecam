@@ -318,7 +318,9 @@ phonecam/
 - Fixed loopback format with scaling; placeholder frame when idle.
 - No audio, LAN only, pairing-code security, no video encryption in v1.
 - Waybar status indicator: **later phase**, not v1 (the `phonecam status` CLI is
-  the hook it will use).
+  the hook it will use). **Done 2026-12** as an Omarchy bar widget plus a
+  `phonecam tray` StatusNotifierItem for other desktops
+  (`2026-11-29-phonecam-linux-indicator-design.md`).
 
 ## Left to the builder
 
