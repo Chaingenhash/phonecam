@@ -16,6 +16,9 @@ pub mod pipeline;
 pub mod rtp;
 pub mod sink;
 pub mod status;
+#[cfg(target_os = "linux")]
+pub mod tray;
+pub mod tray_model;
 pub mod warp;
 #[cfg(windows)]
 pub mod win;

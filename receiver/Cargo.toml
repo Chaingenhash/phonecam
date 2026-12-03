@@ -35,6 +35,10 @@ embed-resource = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+notify-rust = "4"
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
 windows = { version = "0.62", features = [

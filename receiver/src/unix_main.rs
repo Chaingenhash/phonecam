@@ -11,8 +11,8 @@ use phonecam::config::{config_path, load_config, pairing_path, Config};
 use std::os::unix::process::CommandExt;
 
 use phonecam::daemon::{self, DaemonConfig, Exit};
-use phonecam::desktop::parse_set_args;
 use phonecam::daemon_cfg::{self, check_dimension, Overrides};
+use phonecam::desktop::parse_set_args;
 use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
 
 #[derive(Parser)]
@@ -48,6 +48,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show a tray icon with the state and a settings menu (desktops with a
+    /// StatusNotifierItem tray; on Omarchy use the bar widget instead).
+    #[cfg(target_os = "linux")]
+    Tray,
     /// Change settings: size=720p|1080p level=on|off smoothing=<0-5> quality=lower|normal|high
     Set {
         #[arg(required = true, value_name = "KEY=VALUE")]
@@ -129,6 +133,8 @@ fn client_command(cmd: Command) -> anyhow::Result<()> {
     let mut client = StatusClient::connect(&socket_path()?)?;
     match cmd {
         Command::Daemon(_) => unreachable!("not a client command"),
+        #[cfg(target_os = "linux")]
+        Command::Tray => unreachable!("not a client command"),
         Command::Pair { phone } => cli::pair(&mut client, phone, &mut std::io::stdout()),
         Command::Status { json } => match client.request(&StatusRequest::Status)? {
             StatusReply::Status(s) if json => {
@@ -205,6 +211,12 @@ pub fn main() -> anyhow::Result<()> {
                         .context(format!("cannot restart {}", exe.display())))
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        Command::Tray => {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                .init();
+            phonecam::tray::run()
         }
         cmd => {
             env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -287,6 +299,7 @@ mod tests {
             matches!(c(&["r", "set", "size=1080p", "level=off"]), Ok(Command::Set { values }) if values == ["size=1080p", "level=off"])
         );
         assert!(c(&["r", "set"]).is_err());
+        assert!(matches!(c(&["r", "tray"]), Ok(Command::Tray)));
     }
 
     #[test]

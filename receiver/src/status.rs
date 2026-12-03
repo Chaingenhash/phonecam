@@ -22,7 +22,9 @@ pub const PAIR_RESULT_TIMEOUT: Duration = Duration::from_secs(150);
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum StatusRequest {
     Status,
-    Pair { phone_id: Option<String> },
+    Pair {
+        phone_id: Option<String>,
+    },
     Forget,
     Start,
     /// The saved settings (reply `settings`).

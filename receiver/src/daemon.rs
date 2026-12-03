@@ -41,12 +41,12 @@ use log::{debug, info, warn};
 
 use crate::card::Banner;
 use crate::config::{load_config, save_config, LevelSettings};
-use crate::desktop::{self, apply_plan, Applied, ApplyWhen, Settings, SettingsChange};
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
 };
 use crate::control::proto::{CameraInfo, CameraSettings, Msg};
+use crate::desktop::{self, apply_plan, Applied, ApplyWhen, Settings, SettingsChange};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
@@ -1475,7 +1475,10 @@ impl Shell {
         };
         let old = Settings::from_config(&cfg);
         let new = change.applied_to(&old);
-        if let Err(e) = new.apply_to(&mut cfg).and_then(|()| save_config(path, &cfg)) {
+        if let Err(e) = new
+            .apply_to(&mut cfg)
+            .and_then(|()| save_config(path, &cfg))
+        {
             return (error(format!("{e:#}")), Vec::new());
         }
         info!("settings saved: {change:?}");

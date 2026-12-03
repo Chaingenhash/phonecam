@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=phonecam tray
+Comment=Phone webcam state and settings in the tray. Not needed on Omarchy: use the bar widget.
+Exec=phonecam tray
+Icon=camera-web
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true

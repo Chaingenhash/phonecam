@@ -757,7 +757,12 @@ fn set_settings_idle_restarts_now() {
         StatusReply::Applied { when: Applied::Now }
     );
     let text = std::fs::read_to_string(&file).unwrap();
-    for want in ["width = 1920", "height = 1080", "sharpness = 4", "phone = \"127.0.0.1\""] {
+    for want in [
+        "width = 1920",
+        "height = 1080",
+        "sharpness = 4",
+        "phone = \"127.0.0.1\"",
+    ] {
         assert!(text.contains(want), "{want} in {text}");
     }
     let exit = waiter(d).recv_timeout(Duration::from_secs(2)).unwrap();
@@ -794,8 +799,15 @@ fn set_smoothing_is_live() {
         smooth_s: Some(2.5),
         ..Default::default()
     };
-    assert_eq!(set(&d, change), StatusReply::Applied { when: Applied::Live });
-    assert!(std::fs::read_to_string(&file).unwrap().contains("smooth_s = 2.5"));
+    assert_eq!(
+        set(&d, change),
+        StatusReply::Applied {
+            when: Applied::Live
+        }
+    );
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("smooth_s = 2.5"));
     assert!(matches!(
         d.request(StatusRequest::GetSettings),
         StatusReply::Settings { pending: false, .. }
@@ -818,8 +830,15 @@ fn set_settings_bad_config_untouched() {
 #[test]
 fn set_settings_pinned_size() {
     let (d, file, _phone) = settings_daemon("setpinned", CONFIG, &["size"]);
-    assert_eq!(set(&d, size_1080()), StatusReply::Applied { when: Applied::None });
-    assert!(std::fs::read_to_string(&file).unwrap().contains("width = 1920"));
+    assert_eq!(
+        set(&d, size_1080()),
+        StatusReply::Applied {
+            when: Applied::None
+        }
+    );
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("width = 1920"));
     assert!(matches!(
         d.request(StatusRequest::GetSettings),
         StatusReply::Settings { pending: false, ref pinned, .. } if pinned == &["size"]

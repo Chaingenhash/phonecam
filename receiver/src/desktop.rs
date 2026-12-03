@@ -159,7 +159,6 @@ pub fn apply_plan(old: &Settings, new: &Settings, camera_in_use: bool) -> (Optio
     (smoothing, when)
 }
 
-
 /// When a saved settings change takes effect (reply to `set_settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,8 +204,8 @@ pub const PROBLEM_AFTER: Duration = Duration::from_secs(5);
 /// The indicator for `s`; `in_state_for` is how long `s.connection` has held
 /// its value. Rows are checked in order, first match wins.
 pub fn indicator(s: &StatusSnapshot, in_state_for: Duration) -> Indicator {
-    let missing = matches!(s.connection.as_str(), "searching" | "connecting")
-        && in_state_for > PROBLEM_AFTER;
+    let missing =
+        matches!(s.connection.as_str(), "searching" | "connecting") && in_state_for > PROBLEM_AFTER;
     if s.usage_watch_lost
         || !s.paired
         || matches!(s.connection.as_str(), "unpaired" | "rejected")
@@ -526,7 +525,11 @@ mod tests {
     #[test]
     fn indicator_problem_cases() {
         for c in ["unpaired", "rejected"] {
-            assert_eq!(indicator(&snap(c), Duration::ZERO), Indicator::Problem, "{c}");
+            assert_eq!(
+                indicator(&snap(c), Duration::ZERO),
+                Indicator::Problem,
+                "{c}"
+            );
         }
         let mut b = snap("connected");
         b.camera_blocked = true;
@@ -534,10 +537,22 @@ mod tests {
         for c in ["searching", "connecting"] {
             let mut s = snap(c);
             s.consumer_active = true;
-            assert_eq!(indicator(&s, Duration::from_secs(4)), Indicator::Starting, "{c} 4 s");
-            assert_eq!(indicator(&s, Duration::from_secs(6)), Indicator::Problem, "{c} 6 s");
+            assert_eq!(
+                indicator(&s, Duration::from_secs(4)),
+                Indicator::Starting,
+                "{c} 4 s"
+            );
+            assert_eq!(
+                indicator(&s, Duration::from_secs(6)),
+                Indicator::Problem,
+                "{c} 6 s"
+            );
             s.consumer_active = false;
-            assert_eq!(indicator(&s, Duration::from_secs(6)), Indicator::Problem, "{c} idle 6 s");
+            assert_eq!(
+                indicator(&s, Duration::from_secs(6)),
+                Indicator::Problem,
+                "{c} idle 6 s"
+            );
         }
     }
 
