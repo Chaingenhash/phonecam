@@ -147,3 +147,106 @@ pub fn pair(
         other => bail!("unexpected reply from the daemon: {other:?}"),
     }
 }
+
+/// What the user sees for a daemon error. A daemon from before a request
+/// existed answers `bad request: unknown variant …`: say to restart it.
+pub fn friendly_error(msg: &str) -> String {
+    if msg.starts_with("bad request: unknown variant") {
+        "the running phonecam daemon is older than this command; restart it: systemctl --user restart phonecam".into()
+    } else {
+        msg.into()
+    }
+}
+
+/// `phonecam settings`.
+pub fn format_settings(s: &crate::desktop::Settings, pending: bool, pinned: &[String]) -> String {
+    let mut t = format!(
+        "Picture size: {}x{}\nHorizon lock: {}\nSmoothing: {:.1} s\nQuality: {}\n",
+        s.size.0,
+        s.size.1,
+        if s.level { "on" } else { "off" },
+        s.smooth_s,
+        match s.quality {
+            crate::desktop::Quality::Lower => "lower",
+            crate::desktop::Quality::Normal => "normal",
+            crate::desktop::Quality::High => "high",
+        }
+    );
+    if pending {
+        t.push_str("(changes waiting for the next call)\n");
+    }
+    if pinned.iter().any(|p| p == "size") {
+        t.push_str("(size set by a command-line flag)\n");
+    }
+    t
+}
+
+/// `phonecam set`'s one line; `size_pinned_and_changed`: the change named a
+/// size that a command-line flag overrides.
+pub fn format_applied(a: crate::desktop::Applied, size_pinned_and_changed: bool) -> String {
+    use crate::desktop::Applied;
+    match a {
+        Applied::Live | Applied::Now => "Applied.",
+        Applied::NextCall => "Saved. Applies at the next call.",
+        Applied::None if size_pinned_and_changed => {
+            "Saved; the size is set by a command-line flag."
+        }
+        Applied::None => "No change.",
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Applied, Quality, Settings};
+
+    #[test]
+    fn old_daemon_message() {
+        let m = friendly_error(
+            "bad request: unknown variant `get_settings`, expected one of `status`, `pair`",
+        );
+        assert!(m.contains("systemctl --user restart phonecam"), "{m}");
+        assert!(m.contains("older"), "{m}");
+        assert_eq!(friendly_error("x"), "x");
+    }
+
+    #[test]
+    fn settings_text() {
+        let s = Settings {
+            size: (1920, 1080),
+            level: false,
+            smooth_s: 2.5,
+            quality: Quality::High,
+            phone: String::new(),
+        };
+        let t = format_settings(&s, true, &["size".into()]);
+        for want in [
+            "Picture size: 1920x1080",
+            "Horizon lock: off",
+            "Smoothing: 2.5 s",
+            "Quality: high",
+            "(changes waiting for the next call)",
+            "(size set by a command-line flag)",
+        ] {
+            assert!(t.contains(want), "{want} in {t}");
+        }
+        let plain = format_settings(&s, false, &[]);
+        assert!(!plain.contains('('), "{plain}");
+    }
+
+    #[test]
+    fn applied_text() {
+        assert_eq!(
+            format_applied(Applied::NextCall, false),
+            "Saved. Applies at the next call."
+        );
+        assert_eq!(
+            format_applied(Applied::None, true),
+            "Saved; the size is set by a command-line flag."
+        );
+        assert_eq!(format_applied(Applied::None, false), "No change.");
+        assert_eq!(format_applied(Applied::Live, false), "Applied.");
+        assert_eq!(format_applied(Applied::Now, false), "Applied.");
+    }
+}

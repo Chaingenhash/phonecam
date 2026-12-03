@@ -8,7 +8,10 @@ use clap::{Parser, Subcommand};
 
 use phonecam::cli;
 use phonecam::config::{config_path, load_config, pairing_path, Config};
-use phonecam::daemon::{self, DaemonConfig};
+use std::os::unix::process::CommandExt;
+
+use phonecam::daemon::{self, DaemonConfig, Exit};
+use phonecam::desktop::parse_set_args;
 use phonecam::daemon_cfg::{self, check_dimension, Overrides};
 use phonecam::status::{socket_path, StatusClient, StatusReply, StatusRequest};
 
@@ -39,6 +42,17 @@ enum Command {
     Forget,
     /// Ask the phone to start streaming now (e.g. after it stopped on an error).
     Start,
+    /// Show the saved settings.
+    Settings {
+        /// Print JSON: {"settings":{…},"pending":bool,"pinned":[…]}.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change settings: size=720p|1080p level=on|off smoothing=<0-5> quality=lower|normal|high
+    Set {
+        #[arg(required = true, value_name = "KEY=VALUE")]
+        values: Vec<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -102,6 +116,15 @@ fn simple(client: &mut StatusClient, req: StatusRequest, done: &str) -> anyhow::
     }
 }
 
+/// The binary to re-exec: after `cargo install` replaced it, Linux names the
+/// running one `… (deleted)`; the new file at the same path is the one to run.
+fn restart_exe(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) if !exe.exists() => PathBuf::from(s),
+        _ => exe,
+    }
+}
+
 fn client_command(cmd: Command) -> anyhow::Result<()> {
     let mut client = StatusClient::connect(&socket_path()?)?;
     match cmd {
@@ -119,6 +142,45 @@ fn client_command(cmd: Command) -> anyhow::Result<()> {
             StatusReply::Error { msg } => anyhow::bail!("{msg}"),
             other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
         },
+        Command::Settings { json } => match client.request(&StatusRequest::GetSettings)? {
+            StatusReply::Settings {
+                settings,
+                pending,
+                pinned,
+            } => {
+                if json {
+                    let v = serde_json::json!({
+                        "settings": settings,
+                        "pending": pending,
+                        "pinned": pinned,
+                    });
+                    println!("{v}");
+                } else {
+                    print!("{}", cli::format_settings(&settings, pending, &pinned));
+                }
+                Ok(())
+            }
+            StatusReply::Error { msg } => anyhow::bail!("{}", cli::friendly_error(&msg)),
+            other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
+        },
+        Command::Set { values } => {
+            let change = parse_set_args(&values)?;
+            let size_named = change.size.is_some();
+            let pinned = match client.request(&StatusRequest::GetSettings)? {
+                StatusReply::Settings { pinned, .. } => pinned,
+                StatusReply::Error { msg } => anyhow::bail!("{}", cli::friendly_error(&msg)),
+                other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
+            };
+            match client.request(&StatusRequest::SetSettings { change })? {
+                StatusReply::Applied { when } => {
+                    let pinned_size = size_named && pinned.iter().any(|p| p == "size");
+                    println!("{}", cli::format_applied(when, pinned_size));
+                    Ok(())
+                }
+                StatusReply::Error { msg } => anyhow::bail!("{}", cli::friendly_error(&msg)),
+                other => anyhow::bail!("unexpected reply from the daemon: {other:?}"),
+            }
+        }
         Command::Forget => simple(&mut client, StatusRequest::Forget, "Pairing forgotten."),
         Command::Start => simple(&mut client, StatusRequest::Start, "Start requested."),
     }
@@ -130,8 +192,19 @@ pub fn main() -> anyhow::Result<()> {
             env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
                 .init();
             let config = load_config(&config_path()?)?;
-            let cfg = daemon_config(&args, &config, &pairing_path()?)?;
-            daemon::run(cfg, &args.device).map(|_| ()) // re-exec: Task 4
+            let mut cfg = daemon_config(&args, &config, &pairing_path()?)?;
+            cfg.settings_file = Some(config_path()?);
+            match daemon::run(cfg, &args.device)? {
+                Exit::Restart => {
+                    log::info!("restarting to apply settings");
+                    let exe = restart_exe(std::env::current_exe()?);
+                    let err = std::process::Command::new(&exe)
+                        .args(std::env::args_os().skip(1))
+                        .exec();
+                    Err(anyhow::Error::new(err)
+                        .context(format!("cannot restart {}", exe.display())))
+                }
+            }
         }
         cmd => {
             env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -197,6 +270,45 @@ mod tests {
         ));
         assert!(matches!(c(&["r", "forget"]), Command::Forget));
         assert!(matches!(c(&["r", "start"]), Command::Start));
+    }
+
+    #[test]
+    fn settings_and_set_parse() {
+        let c = |v: &[&str]| Cli::try_parse_from(v).map(|c| c.command);
+        assert!(matches!(
+            c(&["r", "settings", "--json"]),
+            Ok(Command::Settings { json: true })
+        ));
+        assert!(matches!(
+            c(&["r", "settings"]),
+            Ok(Command::Settings { json: false })
+        ));
+        assert!(
+            matches!(c(&["r", "set", "size=1080p", "level=off"]), Ok(Command::Set { values }) if values == ["size=1080p", "level=off"])
+        );
+        assert!(c(&["r", "set"]).is_err());
+    }
+
+    #[test]
+    fn restart_runs_the_installed_binary() {
+        assert_eq!(
+            restart_exe(PathBuf::from("/nonexistent/phonecam (deleted)")),
+            PathBuf::from("/nonexistent/phonecam")
+        );
+        assert_eq!(
+            restart_exe(PathBuf::from("/usr/bin/phonecam")),
+            PathBuf::from("/usr/bin/phonecam")
+        );
+    }
+
+    #[test]
+    fn pinned_size_from_flags() {
+        let p = Path::new("/p.json");
+        let f = Config::default();
+        let c = daemon_config(&args(&["--width", "1920", "--height", "1080"]), &f, p).unwrap();
+        assert_eq!(c.pinned, ["size"]);
+        let c = daemon_config(&args(&[]), &f, p).unwrap();
+        assert!(c.pinned.is_empty());
     }
 
     #[test]
