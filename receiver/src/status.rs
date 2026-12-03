@@ -25,6 +25,12 @@ pub enum StatusRequest {
     Pair { phone_id: Option<String> },
     Forget,
     Start,
+    /// The saved settings (reply `settings`).
+    GetSettings,
+    /// Save and apply a change (reply `applied` or `error`).
+    SetSettings {
+        change: crate::desktop::SettingsChange,
+    },
 }
 
 // One short-lived reply per request: boxing the snapshot would only add churn.
@@ -50,6 +56,17 @@ pub enum StatusReply {
         msg: String,
     },
     Ok,
+    /// Reply to `get_settings`. `pending`: saved changes wait for the camera
+    /// to be free; `pinned`: settings a daemon command-line flag overrides.
+    Settings {
+        settings: crate::desktop::Settings,
+        pending: bool,
+        pinned: Vec<String>,
+    },
+    /// Reply to `set_settings`.
+    Applied {
+        when: crate::desktop::Applied,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

@@ -40,8 +40,8 @@ use anyhow::Context;
 use log::{debug, info, warn};
 
 use crate::card::Banner;
-use crate::desktop;
-use crate::config::LevelSettings;
+use crate::config::{load_config, save_config, LevelSettings};
+use crate::desktop::{self, apply_plan, Applied, ApplyWhen, Settings, SettingsChange};
 use crate::control::client::{connect_session, SessionEvent, SessionHandle};
 use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
@@ -116,7 +116,21 @@ pub struct DaemonConfig {
     pub bind: IpAddr,
     /// Log every client-usage event at info level (Plan 1 `--watch-usage`).
     pub log_usage: bool,
+    /// The config file `get_settings`/`set_settings` read and write; `None`
+    /// = those requests are refused.
+    pub settings_file: Option<PathBuf>,
+    /// Settings a command-line flag overrides (`"size"`).
+    pub pinned: Vec<String>,
 }
+
+/// Why a daemon stopped without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Saved settings need a fresh start (the camera is free now).
+    Restart,
+}
+
+const NO_SETTINGS: &str = "settings are not available in this daemon";
 
 /// The video thread's 5 s summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -318,6 +332,11 @@ impl DaemonCore {
         self.restart_pending
     }
 
+    /// An app is using the camera (as far as the usage watcher knows).
+    pub fn consumer_active(&self) -> bool {
+        self.od.consumer_active()
+    }
+
     pub fn handle(&mut self, input: DaemonInput, now: Instant) -> Vec<Action> {
         self.now = now;
         let mut acts = Vec::new();
@@ -361,6 +380,11 @@ impl DaemonCore {
                     StatusRequest::Pair { .. } => StatusReply::Error {
                         msg: "pairing is not available here".into(),
                     },
+                    StatusRequest::GetSettings | StatusRequest::SetSettings { .. } => {
+                        StatusReply::Error {
+                            msg: NO_SETTINGS.into(),
+                        }
+                    }
                 };
                 let _ = reply.send(r);
             }
@@ -966,6 +990,7 @@ pub struct DaemonHandle {
     /// Names of threads that ended ("video", "control").
     exited: Receiver<&'static str>,
     mdns: Option<mdns_sd::ServiceDaemon>,
+    restart: Arc<AtomicBool>,
 }
 
 impl DaemonHandle {
@@ -995,10 +1020,11 @@ impl DaemonHandle {
         self.sender().request(req, None)
     }
 
-    /// Block until the video or the control thread ends (only on error: the
-    /// device or the socket failed, or a thread panicked), then stop the
-    /// rest. Always an error, so a supervisor restarts the daemon.
-    pub fn wait(mut self) -> anyhow::Result<()> {
+    /// Block until the video or the control thread ends, then stop the
+    /// rest. `Ok(Exit::Restart)` when saved settings asked for a restart;
+    /// any other end (the device or the socket failed, a thread panicked) is
+    /// an error, so a supervisor restarts the daemon.
+    pub fn wait(mut self) -> anyhow::Result<Exit> {
         let first = self.exited.recv().unwrap_or("control");
         self.stop.store(true, Ordering::SeqCst);
         let video = self.video.take().map(|v| {
@@ -1007,6 +1033,7 @@ impl DaemonHandle {
         });
         self.stop_all();
         match (first, video) {
+            ("control", _) if self.restart.load(Ordering::SeqCst) => Ok(Exit::Restart),
             (_, Some(Err(e))) => Err(e),
             ("video", _) => Err(anyhow::anyhow!("video thread ended")),
             _ => Err(anyhow::anyhow!("control thread ended unexpectedly")),
@@ -1364,6 +1391,10 @@ struct Shell {
     pairing_path: PathBuf,
     pair_job: Option<PairJob>,
     jobs: u64,
+    settings_file: Option<PathBuf>,
+    pinned: Vec<String>,
+    /// Set on [`Action::Restart`]: the control loop ends, `wait` reports it.
+    restart: Arc<AtomicBool>,
 }
 
 impl Shell {
@@ -1400,8 +1431,78 @@ impl Shell {
                         .handle(DaemonInput::Status(StatusRequest::Forget, reply), now)
                 }
             },
+            StatusRequest::GetSettings => {
+                let _ = reply.send(self.get_settings());
+                Vec::new()
+            }
+            StatusRequest::SetSettings { change } => {
+                let (r, inputs) = self.set_settings(&change);
+                let _ = reply.send(r);
+                let mut acts = Vec::new();
+                for i in inputs {
+                    acts.extend(self.core.handle(i, now));
+                }
+                acts
+            }
             req => self.core.handle(DaemonInput::Status(req, reply), now),
         }
+    }
+
+    fn get_settings(&self) -> StatusReply {
+        let Some(path) = &self.settings_file else {
+            return error(NO_SETTINGS);
+        };
+        match load_config(path) {
+            Ok(c) => StatusReply::Settings {
+                settings: Settings::from_config(&c),
+                pending: self.core.restart_pending(),
+                pinned: self.pinned.clone(),
+            },
+            Err(e) => error(format!("{e:#}")),
+        }
+    }
+
+    /// Save `change` to the config file; the reply and what the core must do
+    /// (live smoothing, a restart once the camera is free). A config file
+    /// that does not parse is left as it is.
+    fn set_settings(&self, change: &SettingsChange) -> (StatusReply, Vec<DaemonInput>) {
+        let Some(path) = &self.settings_file else {
+            return (error(NO_SETTINGS), Vec::new());
+        };
+        let mut cfg = match load_config(path) {
+            Ok(c) => c,
+            Err(e) => return (error(format!("{e:#}")), Vec::new()),
+        };
+        let old = Settings::from_config(&cfg);
+        let new = change.applied_to(&old);
+        if let Err(e) = new.apply_to(&mut cfg).and_then(|()| save_config(path, &cfg)) {
+            return (error(format!("{e:#}")), Vec::new());
+        }
+        info!("settings saved: {change:?}");
+        // A size a command-line flag pins is saved but changes nothing now.
+        let effective = Settings {
+            size: if self.pinned.iter().any(|p| p == "size") {
+                old.size
+            } else {
+                new.size
+            },
+            ..new
+        };
+        let (smooth, when) = apply_plan(&old, &effective, self.core.consumer_active());
+        let mut inputs = Vec::new();
+        if let Some(s) = smooth {
+            inputs.push(DaemonInput::SetSmoothing(s));
+        }
+        let applied = match when {
+            ApplyWhen::Now => Applied::Now,
+            ApplyWhen::WhenIdle => Applied::NextCall,
+            ApplyWhen::Never if smooth.is_some() => Applied::Live,
+            ApplyWhen::Never => Applied::None,
+        };
+        if when != ApplyWhen::Never {
+            inputs.push(DaemonInput::RestartWhenIdle);
+        }
+        (StatusReply::Applied { when: applied }, inputs)
     }
 
     /// Start a pairing worker, which then answers the request itself.
@@ -1549,7 +1650,10 @@ impl Shell {
                     info!("horizon lock smoothing {s:.1} s");
                     let _ = self.video_tx.send(VideoCtl::Smoothing(s));
                 }
-                Action::Restart => info!("camera free: restarting for the saved settings"),
+                Action::Restart => {
+                    info!("camera free: restarting for the saved settings");
+                    self.restart.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -1609,6 +1713,9 @@ fn control_loop(mut sh: Shell, rx: Receiver<ShellInput>) {
             Err(RecvTimeoutError::Timeout) => sh.core.tick(now),
         };
         sh.apply(acts, now);
+        if sh.restart.load(Ordering::SeqCst) {
+            return;
+        }
         let c = sh.core.connection();
         if c != last_conn {
             info!("phone connection: {c}");
@@ -1641,6 +1748,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
     let (video_tx, video_rx) = mpsc::channel();
     let (exit_tx, exited) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
+    let restart = Arc::new(AtomicBool::new(false));
 
     let mdns = if cfg.phone_override.is_some() {
         info!("phone address from config: {:?}", cfg.phone_override);
@@ -1682,6 +1790,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
             video_loop(sock, pipeline, smooth_s, &stop, &tx, &video_rx)
         })?
     };
+    let (cfg_settings_file, cfg_pinned) = (cfg.settings_file.clone(), cfg.pinned.clone());
     let shell = Shell {
         pairing_path: cfg.pairing_path.clone(),
         core: DaemonCore::new(cfg, pairing),
@@ -1691,6 +1800,9 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         video_tx,
         pair_job: None,
         jobs: 0,
+        settings_file: cfg_settings_file,
+        pinned: cfg_pinned,
+        restart: restart.clone(),
     };
     let control = {
         let guard = ExitGuard(exit_tx, "control");
@@ -1708,6 +1820,7 @@ pub fn spawn<S: FrameSink + Send + 'static>(
         control: Some(control),
         exited,
         mdns,
+        restart,
     })
 }
 
@@ -1735,7 +1848,7 @@ pub fn load_pairing_or_unpaired(path: &Path) -> Option<Pairing> {
 /// The `phonecam daemon` entry point: write to the v4l2loopback `device`,
 /// watch its consumers, serve the status socket, and run until the device or
 /// socket fails.
-pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<()> {
+pub fn run(cfg: DaemonConfig, device: &Path) -> anyhow::Result<Exit> {
     let pairing = load_pairing_or_unpaired(&cfg.pairing_path);
     match &pairing {
         Some(p) => info!("paired with {} ({})", p.phone_name, p.phone_id),

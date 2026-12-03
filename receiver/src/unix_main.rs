@@ -75,7 +75,7 @@ fn daemon_config(
     config: &Config,
     pairing_path: &Path,
 ) -> anyhow::Result<DaemonConfig> {
-    daemon_cfg::daemon_config(&args.overrides(), config, pairing_path)
+    daemon_cfg::daemon_config(&args.overrides(), config, pairing_path, None)
 }
 
 impl Args {
@@ -131,7 +131,7 @@ pub fn main() -> anyhow::Result<()> {
                 .init();
             let config = load_config(&config_path()?)?;
             let cfg = daemon_config(&args, &config, &pairing_path()?)?;
-            daemon::run(cfg, &args.device)
+            daemon::run(cfg, &args.device).map(|_| ()) // re-exec: Task 4
         }
         cmd => {
             env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))

@@ -49,6 +49,8 @@ fn cfg() -> DaemonConfig {
         pairing_path: PathBuf::from("/nonexistent/pairing.json"),
         bind: "0.0.0.0".parse().unwrap(),
         log_usage: false,
+        settings_file: None,
+        pinned: Vec::new(),
         camera: None,
         // Off: the other tests see today's plain start.
         level: LevelSettings {

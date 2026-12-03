@@ -13,7 +13,8 @@ use fake_phone::{CodeEntry, FakePhone};
 use phonecam::cli;
 use phonecam::config::LevelSettings;
 use phonecam::control::pairing::load_pairing;
-use phonecam::daemon::{self, DaemonConfig};
+use phonecam::daemon::{self, DaemonConfig, DaemonHandle, DaemonInput, Exit};
+use phonecam::desktop::{Applied, Quality, Settings, SettingsChange};
 use phonecam::sink::FrameSink;
 use phonecam::status::{
     self, socket_path_for, LevelStatus, StatusClient, StatusReply, StatusRequest, StatusSnapshot,
@@ -438,6 +439,8 @@ fn daemon_cfg(phone: &FakePhone, pairing_path: PathBuf) -> DaemonConfig {
             enabled: false,
             ..LevelSettings::default()
         },
+        settings_file: None,
+        pinned: Vec::new(),
     }
 }
 
@@ -680,4 +683,167 @@ fn pair_with_cancel_aborts() {
     }));
     assert!(matches!(t.join().unwrap(), StatusReply::Error { .. }));
     d.shutdown();
+}
+
+// --- settings over the socket ---
+
+const CONFIG: &str = "phone = \"127.0.0.1\"\n\n[camera]\nsharpness = 4\n";
+
+/// A daemon (unpaired, fake phone) whose settings live in `dir/config.toml`
+/// (written with `config`), and the config path.
+fn settings_daemon(
+    name: &str,
+    config: &str,
+    pinned: &[&str],
+) -> (DaemonHandle, PathBuf, FakePhone) {
+    let phone = FakePhone::spawn(None, true);
+    let dir = tmpdir(name);
+    let file = dir.join("config.toml");
+    std::fs::write(&file, config).unwrap();
+    let mut cfg = daemon_cfg(&phone, dir.join("pairing.json"));
+    cfg.settings_file = Some(file.clone());
+    cfg.pinned = pinned.iter().map(|s| s.to_string()).collect();
+    (daemon::spawn(cfg, None, NullSink).unwrap(), file, phone)
+}
+
+fn set(d: &DaemonHandle, change: SettingsChange) -> StatusReply {
+    d.request(StatusRequest::SetSettings { change })
+}
+
+fn size_1080() -> SettingsChange {
+    SettingsChange {
+        size: Some((1920, 1080)),
+        ..Default::default()
+    }
+}
+
+/// `wait()` on another thread: its result, if it returns within `t`.
+fn waiter(d: DaemonHandle) -> mpsc::Receiver<anyhow::Result<Exit>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(d.wait());
+    });
+    rx
+}
+
+#[test]
+fn get_settings_reads_file() {
+    let (d, _file, _phone) = settings_daemon("getset", CONFIG, &[]);
+    let dir = tmpdir("getset-sock");
+    let sock = dir.join("phonecam.sock");
+    let _srv = daemon::serve_status(&sock, d.sender()).unwrap();
+    let mut c = StatusClient::connect(&sock).unwrap();
+    assert_eq!(
+        c.request(&StatusRequest::GetSettings).unwrap(),
+        StatusReply::Settings {
+            settings: Settings {
+                size: (1280, 720),
+                level: true,
+                smooth_s: 1.0,
+                quality: Quality::Normal,
+                phone: "127.0.0.1".into(),
+            },
+            pending: false,
+            pinned: vec![],
+        }
+    );
+}
+
+#[test]
+fn set_settings_idle_restarts_now() {
+    let (d, file, _phone) = settings_daemon("setidle", CONFIG, &[]);
+    assert_eq!(
+        set(&d, size_1080()),
+        StatusReply::Applied { when: Applied::Now }
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    for want in ["width = 1920", "height = 1080", "sharpness = 4", "phone = \"127.0.0.1\""] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    let exit = waiter(d).recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(exit, Ok(Exit::Restart)), "{exit:?}");
+}
+
+#[test]
+fn set_settings_in_use_waits() {
+    let (d, _file, _phone) = settings_daemon("setbusy", CONFIG, &[]);
+    d.send(DaemonInput::Usage(1));
+    assert_eq!(
+        set(&d, size_1080()),
+        StatusReply::Applied {
+            when: Applied::NextCall
+        }
+    );
+    assert!(matches!(
+        d.request(StatusRequest::GetSettings),
+        StatusReply::Settings { pending: true, .. }
+    ));
+    let input = d.sender();
+    let exited = waiter(d);
+    assert!(exited.recv_timeout(Duration::from_secs(1)).is_err());
+    // The app leaves; after the 1 s grace the daemon restarts.
+    input.send(DaemonInput::Usage(0));
+    let exit = exited.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(exit, Ok(Exit::Restart)), "{exit:?}");
+}
+
+#[test]
+fn set_smoothing_is_live() {
+    let (d, file, _phone) = settings_daemon("setsmooth", CONFIG, &[]);
+    let change = SettingsChange {
+        smooth_s: Some(2.5),
+        ..Default::default()
+    };
+    assert_eq!(set(&d, change), StatusReply::Applied { when: Applied::Live });
+    assert!(std::fs::read_to_string(&file).unwrap().contains("smooth_s = 2.5"));
+    assert!(matches!(
+        d.request(StatusRequest::GetSettings),
+        StatusReply::Settings { pending: false, .. }
+    ));
+    let exited = waiter(d);
+    assert!(exited.recv_timeout(Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn set_settings_bad_config_untouched() {
+    let bad = "width = \"x\"\n";
+    let (d, file, _phone) = settings_daemon("setbad", bad, &[]);
+    let StatusReply::Error { msg } = set(&d, size_1080()) else {
+        panic!("expected an error");
+    };
+    assert!(msg.contains("config.toml"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+}
+
+#[test]
+fn set_settings_pinned_size() {
+    let (d, file, _phone) = settings_daemon("setpinned", CONFIG, &["size"]);
+    assert_eq!(set(&d, size_1080()), StatusReply::Applied { when: Applied::None });
+    assert!(std::fs::read_to_string(&file).unwrap().contains("width = 1920"));
+    assert!(matches!(
+        d.request(StatusRequest::GetSettings),
+        StatusReply::Settings { pending: false, ref pinned, .. } if pinned == &["size"]
+    ));
+    let exited = waiter(d);
+    assert!(exited.recv_timeout(Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn settings_unavailable_without_file() {
+    let phone = FakePhone::spawn(None, true);
+    let dir = tmpdir("nosettings");
+    let d = daemon::spawn(daemon_cfg(&phone, dir.join("pairing.json")), None, NullSink).unwrap();
+    for req in [
+        StatusRequest::GetSettings,
+        StatusRequest::SetSettings {
+            change: size_1080(),
+        },
+    ] {
+        assert_eq!(
+            d.request(req),
+            StatusReply::Error {
+                msg: "settings are not available in this daemon".into()
+            }
+        );
+    }
 }

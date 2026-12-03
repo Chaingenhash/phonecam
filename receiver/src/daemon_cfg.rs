@@ -101,6 +101,7 @@ pub fn daemon_config(
     args: &Overrides,
     config: &Config,
     pairing_path: &Path,
+    settings_file: Option<&Path>,
 ) -> anyhow::Result<DaemonConfig> {
     let dim = |cli: Option<u32>, file: Option<u32>, key: &str, default: u32| match cli {
         Some(v) => Ok(v),
@@ -140,5 +141,11 @@ pub fn daemon_config(
         pairing_path: pairing_path.to_path_buf(),
         bind: args.bind,
         log_usage: args.watch_usage,
+        settings_file: settings_file.map(Path::to_path_buf),
+        pinned: if args.width.is_some() || args.height.is_some() {
+            vec!["size".into()]
+        } else {
+            Vec::new()
+        },
     })
 }

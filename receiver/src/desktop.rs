@@ -160,6 +160,20 @@ pub fn apply_plan(old: &Settings, new: &Settings, camera_in_use: bool) -> (Optio
 }
 
 
+/// When a saved settings change takes effect (reply to `set_settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applied {
+    /// Smoothing only: already in effect.
+    Live,
+    /// The receiver restarts now (the camera is free).
+    Now,
+    /// The receiver restarts once no app uses the camera.
+    NextCall,
+    /// Nothing to apply (no change, or a size a command-line flag pins).
+    None,
+}
+
 /// The camera state a bar icon shows (`phonecam status` decides it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

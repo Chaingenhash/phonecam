@@ -32,7 +32,7 @@ pub struct Daemon {
 impl Daemon {
     /// Starts the receiver with `cfg`; tells the DLL the picture size.
     pub fn start(cfg: &Config) -> anyhow::Result<Daemon> {
-        let dc = daemon_config(&Overrides::default(), cfg, &pairing_path()?)?;
+        let dc = daemon_config(&Overrides::default(), cfg, &pairing_path()?, None)?;
         if !frameshare::frame_fits(dc.width, dc.height) {
             anyhow::bail!(
                 "picture size {}x{} is too large: phonecam on Windows supports up to {}x{}",
