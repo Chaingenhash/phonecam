@@ -135,7 +135,7 @@ JSON). The rows are checked **in this order**, first match wins
 
 | # | State | When | Icon |
 |---|---|---|---|
-| 1 | Problem | `usage_watch_lost` (consumer info can't be trusted), unpaired, rejected, camera blocked, or searching/connecting for more than 5 s | camera with warning mark |
+| 1 | Problem | `usage_watch_lost` (consumer info can't be trusted), unpaired, rejected, camera blocked, or searching/connecting for more than 5 s while an app wants the camera (with no app a missing phone is Idle; user decision 2026-12-03) | camera with warning mark |
 | 2 | Live | `consumer_active && streaming` | camera, accent/red dot |
 | 3 | Starting | `consumer_active && !streaming` (connected, phone starting) | camera, amber dot |
 | 4 | Idle | anything else, including the 10 s grace after the last app leaves (`streaming && !consumer_active`) | plain camera |

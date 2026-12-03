@@ -204,8 +204,10 @@ pub const PROBLEM_AFTER: Duration = Duration::from_secs(5);
 /// The indicator for `s`; `in_state_for` is how long `s.connection` has held
 /// its value. Rows are checked in order, first match wins.
 pub fn indicator(s: &StatusSnapshot, in_state_for: Duration) -> Indicator {
-    let missing =
-        matches!(s.connection.as_str(), "searching" | "connecting") && in_state_for > PROBLEM_AFTER;
+    // A missing phone is only a problem once an app wants the camera.
+    let missing = s.consumer_active
+        && matches!(s.connection.as_str(), "searching" | "connecting")
+        && in_state_for > PROBLEM_AFTER;
     if s.usage_watch_lost
         || !s.paired
         || matches!(s.connection.as_str(), "unpaired" | "rejected")
@@ -570,10 +572,10 @@ mod tests {
                 Indicator::Problem,
                 "{c} 6 s"
             );
-            s.consumer_active = false;
+            s.consumer_active = false; // no app wants the camera: nothing is broken
             assert_eq!(
                 indicator(&s, Duration::from_secs(6)),
-                Indicator::Problem,
+                Indicator::Idle,
                 "{c} idle 6 s"
             );
         }

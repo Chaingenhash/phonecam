@@ -1410,6 +1410,18 @@ fn restart_waits_for_grace_end() {
 }
 
 #[test]
+fn missing_phone_without_an_app_stays_idle() {
+    let (mut c, t0) = core(Some(pairing()));
+    for i in 0..=60 {
+        c.tick(t0 + s(i));
+    }
+    assert_eq!(c.connection(), "searching");
+    assert_eq!(status(&c).indicator, Some(Indicator::Idle));
+    c.handle(DaemonInput::Usage(1), t0 + s(61));
+    assert_eq!(status(&c).indicator, Some(Indicator::Problem));
+}
+
+#[test]
 fn unreachable_phone_stays_problem_across_retries() {
     let (mut c, t0) = core(Some(pairing()));
     c.handle(
