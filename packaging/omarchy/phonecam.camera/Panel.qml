@@ -35,7 +35,7 @@ Panel {
   // Latest `phonecam status --json`, parsed.
   property var status: ({ state: "off", line: "", details: null, reason: "" })
   // Latest `phonecam settings --json`, parsed.
-  property var settings: ({ ok: false, error: "" })
+  property var camSettings: ({ ok: false, error: "" })
   // Outcome of the last `set` (CLI output or error).
   property string outcome: ""
   // Pairing: "", "running", "code", "phones", "paired", "error".
@@ -150,7 +150,7 @@ Panel {
   CliRun {
     id: settingsProc
     onDone: function(out, err, code) {
-      root.settings = Model.parseSettings(code === 0 ? out : (err || out), code)
+      root.camSettings = Model.parseSettings(code === 0 ? out : (err || out), code)
     }
   }
 
@@ -299,7 +299,7 @@ Panel {
           spacing: Style.space(10)
           enabled: root.controlsEnabled
           opacity: root.settingsReady ? 1 : 0.5
-          visible: root.state !== "off" || root.settings.ok === true
+          visible: root.state !== "off" || root.camSettings.ok === true
 
           PanelSectionHeader {
             text: strings.t("settings.size")
@@ -312,7 +312,7 @@ Panel {
               { value: "720p", label: "1280 × 720" },
               { value: "1080p", label: "1920 × 1080" }
             ]
-            value: root.settings.ok && root.settings.settings.size[0] === 1920 ? "1080p" : "720p"
+            value: root.camSettings.ok && root.camSettings.settings.size[0] === 1920 ? "1080p" : "720p"
             foreground: root.foreground
             fontFamily: root.fontFamily
             focusable: false
@@ -329,7 +329,7 @@ Panel {
             width: parent.width
             label: strings.t("settings.level")
             description: strings.t("settings.levelHint")
-            checked: root.settings.ok === true && root.settings.settings.level === true
+            checked: root.camSettings.ok === true && root.camSettings.settings.level === true
             foreground: root.foreground
             fontFamily: root.fontFamily
             onClicked: root.set("level", !checked)
@@ -347,7 +347,7 @@ Panel {
             minimum: 0.1
             maximum: 5
             step: 0.1
-            value: root.settings.ok ? Math.max(0.1, root.settings.settings.smooth_s) : 1
+            value: root.camSettings.ok ? Math.max(0.1, root.camSettings.settings.smooth_s) : 1
             onReleased: function(v) { root.set("smoothing", v) }
           }
 
@@ -363,7 +363,7 @@ Panel {
               { value: "normal", label: strings.t("quality.normal") },
               { value: "high", label: strings.t("quality.high") }
             ]
-            value: root.settings.ok ? root.settings.settings.quality : ""
+            value: root.camSettings.ok ? root.camSettings.settings.quality : ""
             foreground: root.foreground
             fontFamily: root.fontFamily
             focusable: false
@@ -373,7 +373,7 @@ Panel {
           PlainText {
             visible: text !== ""
             text: root.outcome !== "" ? root.outcome
-              : (root.settings.ok && root.settings.pending ? strings.t("settings.pending") : "")
+              : (root.camSettings.ok && root.camSettings.pending ? strings.t("settings.pending") : "")
             color: root.dim
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.Wrap
@@ -383,8 +383,8 @@ Panel {
 
         // Why there are no settings (old daemon, …) while the daemon runs.
         PlainText {
-          visible: root.state !== "off" && root.settings.ok === false && root.settings.error !== ""
-          text: root.settings.error || ""
+          visible: root.state !== "off" && root.camSettings.ok === false && root.camSettings.error !== ""
+          text: root.camSettings.error || ""
           color: root.dim
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.Wrap

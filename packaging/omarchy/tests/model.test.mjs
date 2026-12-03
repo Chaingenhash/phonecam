@@ -95,3 +95,11 @@ test("pair lines", () => {
   assert.equal(parsePairLine("Waiting for the phone… (Ctrl-C cancels)"), null)
   assert.equal(parsePairLine(""), null)
 })
+
+test("Panel.qml does not shadow the shell's Panel.settings", () => {
+  // The shell writes the widget's manifest settings into `settings` and
+  // `setting()` reads it: a plugin property of that name breaks both.
+  const qml = readFileSync(new URL("../phonecam.camera/Panel.qml", import.meta.url), "utf8")
+  assert.doesNotMatch(qml, /property\s+\S+\s+settings\s*:/)
+  assert.doesNotMatch(qml, /root\.settings\b/)
+})

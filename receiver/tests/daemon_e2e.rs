@@ -1408,3 +1408,28 @@ fn restart_waits_for_grace_end() {
     assert!(acts.contains(&Action::Restart));
     assert!(c.restart_pending());
 }
+
+#[test]
+fn unreachable_phone_stays_problem_across_retries() {
+    let (mut c, t0) = core(Some(pairing()));
+    c.handle(
+        DaemonInput::Endpoint(endpoint(PHONE_ID, "192.168.1.83:5005")),
+        t0,
+    );
+    c.handle(DaemonInput::Usage(1), t0);
+    let mut seen = Vec::new();
+    for ms_ in (0..40_000).step_by(250) {
+        let t = t0 + ms(ms_);
+        c.tick(t);
+        if c.connection() == "connecting" {
+            c.handle(DaemonInput::ConnectFailed("refused".into()), t);
+        }
+        if ms_ > 6_000 {
+            seen.push(status(&c).indicator);
+        }
+    }
+    assert!(
+        seen.iter().all(|i| *i == Some(Indicator::Problem)),
+        "{seen:?}"
+    );
+}

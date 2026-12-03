@@ -866,3 +866,40 @@ fn settings_unavailable_without_file() {
         );
     }
 }
+
+#[test]
+fn set_settings_refuses_a_config_the_daemon_cannot_start_with() {
+    let cfg = "[level]\ncapture_width = 1440\ncapture_height = 1080\n";
+    let (d, file, _phone) = settings_daemon("setinvalid", cfg, &[]);
+    let StatusReply::Error { msg } = set(&d, size_1080()) else {
+        panic!("expected an error");
+    };
+    assert!(msg.contains("capture_width"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), cfg);
+}
+
+#[test]
+fn set_settings_writes_only_the_changed_keys() {
+    let cfg = "width = 1600\nheight = 900\nbitrate = 5000000\n";
+    let (d, file, _phone) = settings_daemon("setonly", cfg, &[]);
+    let change = SettingsChange {
+        smooth_s: Some(2.0),
+        ..Default::default()
+    };
+    assert_eq!(
+        set(&d, change),
+        StatusReply::Applied {
+            when: Applied::Live
+        }
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    for want in [
+        "width = 1600",
+        "height = 900",
+        "bitrate = 5000000",
+        "smooth_s = 2.0",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    assert!(!text.contains("enabled"), "{text}");
+}

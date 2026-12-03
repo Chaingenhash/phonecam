@@ -250,6 +250,29 @@ impl SettingsChange {
     pub fn is_empty(&self) -> bool {
         *self == SettingsChange::default()
     }
+
+    /// Writes only the keys this change names into `c`; every other key,
+    /// including values the menus cannot show (a 1600x900 size, a 5 Mbps
+    /// bitrate), stays as it is.
+    pub fn write_to(&self, c: &mut Config) {
+        if let Some((w, h)) = self.size {
+            c.width = Some(w);
+            c.height = Some(h);
+        }
+        if let Some(q) = self.quality {
+            c.bitrate = Some(q.bitrate());
+        }
+        if self.level.is_some() || self.smooth_s.is_some() {
+            let mut l = c.level.unwrap_or_default();
+            if let Some(on) = self.level {
+                l.enabled = Some(on);
+            }
+            if let Some(s) = self.smooth_s {
+                l.smooth_s = Some(s.clamp(0.0, MAX_SMOOTH_S));
+            }
+            c.level = Some(l);
+        }
+    }
 }
 
 /// Parses `phonecam set` arguments: `size=720p|1080p`, `level=on|off`,

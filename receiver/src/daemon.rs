@@ -46,7 +46,8 @@ use crate::control::pairing::{
     hostname, load_pairing, new_pc_id, pair_begin, save_pairing, Pairing,
 };
 use crate::control::proto::{CameraInfo, CameraSettings, Msg};
-use crate::desktop::{self, apply_plan, Applied, ApplyWhen, Settings, SettingsChange};
+use crate::daemon_cfg;
+use crate::desktop::{self, Applied, Settings, SettingsChange};
 use crate::discovery::{browse, PhoneEndpoint};
 use crate::latency::{mono_us, ClockSync, LatencyStats, RtpClock};
 use crate::ondemand::{Command, OnDemand};
@@ -255,7 +256,8 @@ pub struct DaemonCore {
     banner_sent: Option<Banner>,
     /// When "latency sample out of range" was last logged.
     latency_warned: Option<Instant>,
-    /// [`Self::connection`] as last seen by `step`, and since when.
+    /// [`Self::connection`] as last seen by `step` (searching and
+    /// connecting as one, see [`missing_as_one`]), and since when.
     conn_seen: &'static str,
     conn_since: Instant,
     /// Saved settings wait for the camera to be free (then [`Action::Restart`]).
@@ -264,6 +266,18 @@ pub struct DaemonCore {
     /// `(Instant, mono_us)` at the same moment: maps `now` to the frame clock.
     base: (Instant, i64),
     now: Instant,
+}
+
+/// For the indicator's "phone missing for 5 s": retries cycle between
+/// `searching` and `connecting`, which is one state to the user.
+fn missing_as_one(conn: &str) -> &'static str {
+    match conn {
+        "searching" | "connecting" => "missing",
+        "unpaired" => "unpaired",
+        "connected" => "connected",
+        "rejected" => "rejected",
+        _ => "",
+    }
 }
 
 fn backoff(failures: u32) -> Duration {
@@ -689,7 +703,7 @@ impl DaemonCore {
         if !self.od.consumer_active() {
             self.streamed_for_consumer = false;
         }
-        let conn = self.connection();
+        let conn = missing_as_one(self.connection());
         if conn != self.conn_seen {
             self.conn_seen = conn;
             self.conn_since = now;
@@ -816,7 +830,7 @@ impl DaemonCore {
             indicator: None,
         };
         // Not yet seen by `step`: it changed just now.
-        let held = if snap.connection == self.conn_seen {
+        let held = if missing_as_one(&snap.connection) == self.conn_seen {
             self.now.saturating_duration_since(self.conn_since)
         } else {
             Duration::ZERO
@@ -1469,40 +1483,44 @@ impl Shell {
         let Some(path) = &self.settings_file else {
             return (error(NO_SETTINGS), Vec::new());
         };
-        let mut cfg = match load_config(path) {
+        let old = match load_config(path) {
             Ok(c) => c,
             Err(e) => return (error(format!("{e:#}")), Vec::new()),
         };
-        let old = Settings::from_config(&cfg);
-        let new = change.applied_to(&old);
-        if let Err(e) = new
-            .apply_to(&mut cfg)
-            .and_then(|()| save_config(path, &cfg))
-        {
+        let mut cfg = old.clone();
+        change.write_to(&mut cfg);
+        // Refuse what the daemon could not start with after its restart
+        // (e.g. a size larger than the horizon lock's capture size).
+        if let Err(e) = daemon_cfg::daemon_config(
+            &daemon_cfg::Overrides::default(),
+            &cfg,
+            &self.pairing_path,
+            None,
+        ) {
+            return (error(format!("not saved: {e:#}")), Vec::new());
+        }
+        if let Err(e) = save_config(path, &cfg) {
             return (error(format!("{e:#}")), Vec::new());
         }
         info!("settings saved: {change:?}");
+        let (ol, nl) = (old.level.unwrap_or_default(), cfg.level.unwrap_or_default());
+        let smooth = (ol.smooth_s != nl.smooth_s).then(|| nl.smooth_s.unwrap_or(1.0));
         // A size a command-line flag pins is saved but changes nothing now.
-        let effective = Settings {
-            size: if self.pinned.iter().any(|p| p == "size") {
-                old.size
-            } else {
-                new.size
-            },
-            ..new
-        };
-        let (smooth, when) = apply_plan(&old, &effective, self.core.consumer_active());
+        let size_pinned = self.pinned.iter().any(|p| p == "size");
+        let restart = (!size_pinned && (old.width, old.height) != (cfg.width, cfg.height))
+            || old.bitrate != cfg.bitrate
+            || ol.enabled != nl.enabled;
         let mut inputs = Vec::new();
         if let Some(s) = smooth {
             inputs.push(DaemonInput::SetSmoothing(s));
         }
-        let applied = match when {
-            ApplyWhen::Now => Applied::Now,
-            ApplyWhen::WhenIdle => Applied::NextCall,
-            ApplyWhen::Never if smooth.is_some() => Applied::Live,
-            ApplyWhen::Never => Applied::None,
+        let applied = match (restart, self.core.consumer_active()) {
+            (true, false) => Applied::Now,
+            (true, true) => Applied::NextCall,
+            (false, _) if smooth.is_some() => Applied::Live,
+            (false, _) => Applied::None,
         };
-        if when != ApplyWhen::Never {
+        if restart {
             inputs.push(DaemonInput::RestartWhenIdle);
         }
         (StatusReply::Applied { when: applied }, inputs)
