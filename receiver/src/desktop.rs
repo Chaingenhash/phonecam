@@ -2,6 +2,8 @@
 use crate::cli::sanitize;
 use crate::config::{Config, LevelConfig};
 use crate::status::{StatusReply, StatusSnapshot};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Longest tray line (the tooltip limit is 127 UTF-16 units; menus stay short).
 pub const MAX_TRAY_CHARS: usize = 63;
@@ -50,7 +52,8 @@ pub const SIZES: [(u32, u32); 2] = [(1280, 720), (1920, 1080)];
 pub const MAX_SMOOTH_S: f32 = 5.0;
 
 /// Settings "Quality": the bitrate asked of the phone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Quality {
     Lower,
     Normal,
@@ -76,7 +79,7 @@ impl Quality {
 }
 
 /// What the Settings window edits.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub size: (u32, u32),
     pub level: bool,
@@ -156,11 +159,147 @@ pub fn apply_plan(old: &Settings, new: &Settings, camera_in_use: bool) -> (Optio
     (smoothing, when)
 }
 
+
+/// The camera state a bar icon shows (`phonecam status` decides it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Indicator {
+    /// An app uses the camera and the phone streams.
+    Live,
+    /// An app wants the camera; the phone is starting.
+    Starting,
+    /// Nothing uses the camera (includes the grace after the last app).
+    Idle,
+    /// Something needs the user: unpaired, rejected, blocked, phone missing.
+    Problem,
+}
+
+impl Indicator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Indicator::Live => "live",
+            Indicator::Starting => "starting",
+            Indicator::Idle => "idle",
+            Indicator::Problem => "problem",
+        }
+    }
+}
+
+/// How long the phone may be missing (searching/connecting) before it is a problem.
+pub const PROBLEM_AFTER: Duration = Duration::from_secs(5);
+
+/// The indicator for `s`; `in_state_for` is how long `s.connection` has held
+/// its value. Rows are checked in order, first match wins.
+pub fn indicator(s: &StatusSnapshot, in_state_for: Duration) -> Indicator {
+    let missing = matches!(s.connection.as_str(), "searching" | "connecting")
+        && in_state_for > PROBLEM_AFTER;
+    if s.usage_watch_lost
+        || !s.paired
+        || matches!(s.connection.as_str(), "unpaired" | "rejected")
+        || s.camera_blocked
+        || missing
+    {
+        Indicator::Problem
+    } else if s.consumer_active && s.streaming {
+        Indicator::Live
+    } else if s.consumer_active {
+        Indicator::Starting
+    } else {
+        Indicator::Idle
+    }
+}
+
+/// Some settings to change; `None` = keep.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsChange {
+    #[serde(default)]
+    pub size: Option<(u32, u32)>,
+    #[serde(default)]
+    pub level: Option<bool>,
+    #[serde(default)]
+    pub smooth_s: Option<f32>,
+    #[serde(default)]
+    pub quality: Option<Quality>,
+}
+
+impl SettingsChange {
+    /// `s` with this change's fields replaced.
+    pub fn applied_to(&self, s: &Settings) -> Settings {
+        Settings {
+            size: self.size.unwrap_or(s.size),
+            level: self.level.unwrap_or(s.level),
+            smooth_s: self.smooth_s.unwrap_or(s.smooth_s),
+            quality: self.quality.unwrap_or(s.quality),
+            phone: s.phone.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == SettingsChange::default()
+    }
+}
+
+/// Parses `phonecam set` arguments: `size=720p|1080p`, `level=on|off`,
+/// `smoothing=<0..=5 s>`, `quality=lower|normal|high`.
+pub fn parse_set_args(args: &[String]) -> anyhow::Result<SettingsChange> {
+    use anyhow::bail;
+    if args.is_empty() {
+        bail!("nothing to set; use size=720p|1080p, level=on|off, smoothing=<0-5>, quality=lower|normal|high");
+    }
+    let mut c = SettingsChange::default();
+    for a in args {
+        let Some((k, v)) = a.split_once('=') else {
+            bail!("{a:?}: expected key=value");
+        };
+        let dup = match k {
+            "size" => c
+                .size
+                .replace(match v {
+                    "720p" => SIZES[0],
+                    "1080p" => SIZES[1],
+                    _ => bail!("{a:?}: size is 720p or 1080p"),
+                })
+                .is_some(),
+            "level" => c
+                .level
+                .replace(match v {
+                    "on" => true,
+                    "off" => false,
+                    _ => bail!("{a:?}: level is on or off"),
+                })
+                .is_some(),
+            "smoothing" => {
+                let s: f32 = v
+                    .parse()
+                    .ok()
+                    .filter(|s: &f32| s.is_finite() && (0.0..=MAX_SMOOTH_S).contains(s))
+                    .ok_or_else(|| anyhow::anyhow!("{a:?}: smoothing is seconds, 0 to 5"))?;
+                c.smooth_s.replace(s).is_some()
+            }
+            "quality" => c
+                .quality
+                .replace(match v {
+                    "lower" => Quality::Lower,
+                    "normal" => Quality::Normal,
+                    "high" => Quality::High,
+                    _ => bail!("{a:?}: quality is lower, normal or high"),
+                })
+                .is_some(),
+            _ => bail!("{a:?}: unknown setting (size, level, smoothing, quality)"),
+        };
+        if dup {
+            bail!("{k} given twice");
+        }
+    }
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::control::proto::CameraSettings;
+    use std::time::Duration;
 
     fn snap(connection: &str) -> StatusSnapshot {
         StatusSnapshot {
@@ -356,5 +495,106 @@ mod tests {
             ..Default::default()
         })));
         assert!(!camera_maybe_in_use(Some(&StatusSnapshot::default())));
+    }
+
+    #[test]
+    fn indicator_rows_in_order() {
+        let mut s = snap("connected");
+        assert_eq!(indicator(&s, Duration::ZERO), Indicator::Idle);
+        s.consumer_active = true;
+        assert_eq!(indicator(&s, Duration::ZERO), Indicator::Starting);
+        s.streaming = true;
+        assert_eq!(indicator(&s, Duration::ZERO), Indicator::Live);
+        s.usage_watch_lost = true; // row 1 beats live
+        assert_eq!(indicator(&s, Duration::ZERO), Indicator::Problem);
+    }
+
+    #[test]
+    fn indicator_problem_cases() {
+        for c in ["unpaired", "rejected"] {
+            assert_eq!(indicator(&snap(c), Duration::ZERO), Indicator::Problem, "{c}");
+        }
+        let mut b = snap("connected");
+        b.camera_blocked = true;
+        assert_eq!(indicator(&b, Duration::ZERO), Indicator::Problem);
+        for c in ["searching", "connecting"] {
+            let mut s = snap(c);
+            s.consumer_active = true;
+            assert_eq!(indicator(&s, Duration::from_secs(4)), Indicator::Starting, "{c} 4 s");
+            assert_eq!(indicator(&s, Duration::from_secs(6)), Indicator::Problem, "{c} 6 s");
+            s.consumer_active = false;
+            assert_eq!(indicator(&s, Duration::from_secs(6)), Indicator::Problem, "{c} idle 6 s");
+        }
+    }
+
+    #[test]
+    fn indicator_grace_is_idle() {
+        let mut s = snap("connected");
+        s.streaming = true; // last app left, phone still streaming for the grace
+        assert_eq!(indicator(&s, Duration::ZERO), Indicator::Idle);
+    }
+
+    #[test]
+    fn settings_change_applies_only_given_fields() {
+        let base = Settings {
+            size: SIZES[0],
+            level: true,
+            smooth_s: 1.0,
+            quality: Quality::Normal,
+            phone: "10.0.0.2".into(),
+        };
+        let ch = SettingsChange {
+            size: Some(SIZES[1]),
+            smooth_s: Some(2.5),
+            ..Default::default()
+        };
+        let n = ch.applied_to(&base);
+        assert_eq!(
+            (n.size, n.smooth_s, n.level, n.quality, n.phone.as_str()),
+            (SIZES[1], 2.5, true, Quality::Normal, "10.0.0.2")
+        );
+        assert!(SettingsChange::default().is_empty());
+        assert!(!ch.is_empty());
+    }
+
+    #[test]
+    fn parse_set_args_accepts_all_keys() {
+        let a: Vec<String> = ["size=1080p", "level=off", "smoothing=0.5", "quality=high"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            parse_set_args(&a).unwrap(),
+            SettingsChange {
+                size: Some((1920, 1080)),
+                level: Some(false),
+                smooth_s: Some(0.5),
+                quality: Some(Quality::High),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_set_args_rejects_bad_input() {
+        for bad in [
+            &[][..],
+            &["size"],
+            &["size=4k"],
+            &["level=maybe"],
+            &["smoothing=6"],
+            &["smoothing=NaN"],
+            &["smoothing=-1"],
+            &["quality=best"],
+            &["colour=red"],
+            &["level=on", "level=off"],
+        ] {
+            let a: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_set_args(&a).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn quality_serializes_lowercase() {
+        assert_eq!(serde_json::to_string(&Quality::Lower).unwrap(), "\"lower\"");
+        assert_eq!(serde_json::to_string(&Indicator::Live).unwrap(), "\"live\"");
     }
 }
